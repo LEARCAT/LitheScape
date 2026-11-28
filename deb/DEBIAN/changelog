@@ -1,3 +1,10 @@
+lithescape (0.2.27) unstable; urgency=medium
+
+  * 修复勾选「自动更换」后立即换壁纸的问题：勾选只记录配置与计时起点，
+    按用户所选时间间隔到期后才切第一张；轮播线程去掉「首次立即执行」分支。
+
+ -- LitheScape <maintainer@lithescape.local>  Sun, 29 Nov 2026 02:40:00 +0800
+
 lithescape (0.2.26) unstable; urgency=medium
 
   * 点托盘图标按壁纸设置来源打开对应视图：收藏里设的进「我的收藏」，
