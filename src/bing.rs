@@ -382,6 +382,8 @@ pub fn apply(index: i32, force: bool, cfg: &Config) -> Result<String, String> {
     state.last_title = meta.title.clone();
     // index 0 = 每日壁纸；翻页到历史日期则是用户选定壁纸
     state.wallpaper_mode = if index == 0 { "daily" } else { "favorite" }.into();
+    // 每日壁纸入口（托盘「每日壁纸」/启动/定时）来自全部壁纸视图
+    state.wallpaper_view = "all".into();
     state.meta.insert(index.to_string(), meta.clone());
     save_state(&state);
 
@@ -397,6 +399,7 @@ pub fn apply_from_preview(
     meta: &MetaInfo,
     image_url: &str,
     index: i32,
+    view: &str,
 ) -> Result<String, String> {
     let dest = image_path(meta, image_url);
     if !dest.exists() {
@@ -412,6 +415,8 @@ pub fn apply_from_preview(
     state.last_title = meta.title.clone();
     // 从画廊选中的壁纸属于用户选定，不再被每日壁纸自动覆盖
     state.wallpaper_mode = "favorite".into();
+    // 记住是在哪个视图设的，托盘左键据此打开对应视图
+    state.wallpaper_view = view.into();
     state.meta.insert(index.to_string(), meta.clone());
     save_state(&state);
 
@@ -431,7 +436,7 @@ pub fn apply_favorite(item: &crate::config::HistoryItem) -> Result<String, Strin
         .position(|h| h.meta.enddate == item.meta.enddate)
         .map(|i| i as i32)
         .unwrap_or(0);
-    apply_from_preview(&item.meta, &item.image_url, index)
+    apply_from_preview(&item.meta, &item.image_url, index, "fav")
 }
 
 /// 读取系统壁纸轮播配置（DBus 属性 WallpaperSlideShow，形如 {"DP-0&&1":"900"}）
