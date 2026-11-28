@@ -209,9 +209,11 @@ fn send_qt_cmd(cmd: &str) -> bool {
 
 /// 在原生画廊窗口显示壁纸。favorites=true 进入「我的收藏」标签。
 /// 窗口为 PyQt5 常驻进程：首次点击拉起进程，之后只发控制命令，唤回毫秒级。
-pub fn open(port: u16, favorites: bool) {
+pub fn open(port: u16, favorites: bool, cur_wall_id: i32) {
     let view = if favorites { "fav" } else { "all" };
-    let cmd = format!("show\t{view}\n");
+    // 带上当前桌面壁纸的真实序号，画廊打开后把选中项对准它，
+    // 避免视图记忆项把它顶掉、导致点托盘就换壁纸。
+    let cmd = format!("show\t{view}\t{cur_wall_id}\n");
     // 直接发命令即完成存活探测：原实现先 connect 探测再 connect 发命令，
     // 白白多一次本地 TCP 往返；本地回环连接被拒是瞬时的，不会引入了望延迟。
     if send_qt_cmd(&cmd) {
@@ -269,16 +271,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
     let path = raw_path.split('?').next().unwrap_or(raw_path);
     let query = raw_path.split_once('?').map(|(_, q)| q).unwrap_or("");
 
-    if path == "/" || path.starts_with("/index.html") {
-        // 旧版浏览器画廊页面已由 PyQt5 原生窗口取代，主程序不再打开浏览器；
-        // 这里只留一个简短提示，避免误访问本地端口时 404。图片/数据接口仍供原生窗口使用。
-        const HINT: &str = concat!(
-            "<!doctype html><meta charset=utf-8><title>LitheScape</title>",
-            "<p style='font:14px sans-serif;color:#666;padding:24px'>",
-            "请从桌面托盘图标打开画廊。</p>"
-        );
-        respond(stream, 200, "text/html; charset=utf-8", HINT.as_bytes());
-    } else if let Some(rest) = path.strip_prefix("/img/") {
+    if let Some(rest) = path.strip_prefix("/img/") {
         // /img/<index>.jpg
         let idx: i32 = rest.trim_end_matches(".jpg").parse().unwrap_or(0);
         let previews = current_items(shared);
@@ -296,7 +289,11 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         // 避免连续切换时通知中心堆积，改由画廊内 toast 反馈。
         let idx: i32 = rest.parse().unwrap_or(0);
         let quiet = query_param(&query, "quiet").as_deref() == Some("1");
-        let (ok, msg) = set_wallpaper(shared, idx);
+        // 画廊前端带上当前视图（all/fav），记录壁纸是在哪设置的；
+        // 老前端或其他调用不带时默认 all，保持原有行为。
+        let view = query_param(&query, "view").unwrap_or_else(|| "all".into());
+        let view = if view == "fav" { "fav" } else { "all" };
+        let (ok, msg) = set_wallpaper(shared, idx, view);
         if !quiet {
             if ok {
                 bing::notify("壁纸已更新", &msg);
@@ -387,9 +384,6 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "application/json; charset=utf-8",
             json.as_bytes(),
         );
-    } else if path == "/view" {
-        // 旧版网页端点，PyQt5 前端不再使用，保留兼容返回 ok
-        respond(stream, 200, "text/plain", b"ok");
     } else if path == "/favicon.ico" || path == "/favicon.png" {
         // 网页标签图标用软件自身图标（内嵌 32x32 PNG，不依赖安装路径）
         const FAVICON: &[u8] =
@@ -400,7 +394,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
     }
 }
 
-fn set_wallpaper(shared: &Shared, idx: i32) -> (bool, String) {
+fn set_wallpaper(shared: &Shared, idx: i32, view: &str) -> (bool, String) {
     if shared.is_busy() {
         return (false, "正在更换壁纸，请稍候".into());
     }
@@ -413,7 +407,7 @@ fn set_wallpaper(shared: &Shared, idx: i32) -> (bool, String) {
         return (false, "正在更换壁纸，请稍候".into());
     }
     let _guard = shared.busy_guard();
-    let result = bing::apply_from_preview(&item.meta, &item.image_url, idx);
+    let result = bing::apply_from_preview(&item.meta, &item.image_url, idx, view);
     match result {
         Ok(msg) => (true, msg),
         Err(e) => (false, e),
@@ -594,21 +588,25 @@ mod tests {
     }
 
     #[test]
-    fn root_route_returns_short_hint() {
-        // 根路径只返回简短提示，旧版浏览器画廊页面已移除，避免误访问时 404。
+    fn browser_gallery_routes_removed() {
+        // 旧浏览器画廊的 /、/index.html、/view 已移除；
+        // 本地端口只剩图片/数据接口供 PyQt5 原生画廊使用。
         use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut client = std::net::TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        let worker = std::thread::spawn(move || handle(&mut server, &shared()));
-        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-        let mut resp = String::new();
-        client.read_to_string(&mut resp).unwrap();
-        worker.join().unwrap();
-        assert!(resp.contains("HTTP/1.1 200 OK"));
-        assert!(resp.contains("text/html"));
-        // 提示页足够短，不再内嵌整套画廊 HTML/CSS/JS。
-        assert!(resp.len() < 600, "根路由响应过长: {} bytes", resp.len());
+        for req_path in ["/", "/index.html", "/view"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let worker = std::thread::spawn(move || handle(&mut server, &shared()));
+            client
+                .write_all(
+                    format!("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", req_path).as_bytes(),
+                )
+                .unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            worker.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 404"), "{} 应返回 404: {}", req_path, resp);
+        }
     }
 }

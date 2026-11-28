@@ -32,6 +32,9 @@ pub struct State {
     pub original_slideshow: String,
     /// 壁纸来源模式：daily=跟随每日壁纸，favorite=用户选定/收藏的壁纸
     pub wallpaper_mode: String,
+    /// 壁纸是在哪个画廊视图设置的：all=全部壁纸，fav=我的收藏。
+    /// 托盘左键据此打开对应视图；空串为老版本状态，按 wallpaper_mode 推断。
+    pub wallpaper_view: String,
     /// 每一天的元信息，键为 idx (0..=7)
     pub meta: std::collections::HashMap<String, MetaInfo>,
 }
@@ -111,22 +114,37 @@ pub fn is_favorite(enddate: &str) -> bool {
     load_favorites().iter().any(|h| h.meta.enddate == enddate)
 }
 
-/// 当前生效的壁纸是否是用户收藏的壁纸。
-/// 依据 state.last_date（设置壁纸时写入的 enddate）判断，
-/// 启动与定时检查用它决定是否跳过「每日壁纸」。
-pub fn current_is_favorite() -> bool {
-    let st = load_state();
-    !st.last_date.is_empty() && is_favorite(&st.last_date)
-}
-
 /// 当前是否处于「收藏 / 用户选定壁纸」模式。
 /// 老版本 state 没有 wallpaper_mode 字段，首次升级时按当前壁纸是否已收藏推断一次。
 pub fn is_favorite_mode() -> bool {
+    is_favorite_mode_from(&load_state())
+}
+
+/// 当前壁纸是在哪个画廊视图设置的，供托盘左键打开对应视图。
+/// 优先用设置时记录的 wallpaper_view；老状态没有该字段时回退到
+/// wallpaper_mode（收藏 / 用户选定视为收藏视图，每日壁纸视为全部视图）。
+pub fn current_wallpaper_view_is_fav() -> bool {
     let st = load_state();
+    if !st.wallpaper_view.is_empty() {
+        return st.wallpaper_view == "fav";
+    }
+    // 老状态没有设置来源字段。wallpaper_mode=favorite 同时涵盖「收藏里设的」
+    // 和「全部里设的历史壁纸」，不能直接当收藏视图；用当前壁纸是否真在收藏夹
+    // 里来区分。每日壁纸（daily）归全部视图。
+    st.wallpaper_mode != "daily" && is_favorite_from(&st)
+}
+
+/// 当前壁纸是否已收藏（无 IO 版本，复用已有 State）。
+fn is_favorite_from(st: &State) -> bool {
+    !st.last_date.is_empty() && is_favorite(&st.last_date)
+}
+
+/// is_favorite_mode 的无 IO 版本，供已有 State 复用。
+fn is_favorite_mode_from(st: &State) -> bool {
     if !st.wallpaper_mode.is_empty() {
         return st.wallpaper_mode == "favorite";
     }
-    current_is_favorite()
+    is_favorite_from(st)
 }
 
 /// 收藏壁纸自动更换配置

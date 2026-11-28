@@ -1,3 +1,13 @@
+lithescape (0.2.26) unstable; urgency=medium
+
+  * 点托盘图标按壁纸设置来源打开对应视图：收藏里设的进「我的收藏」，
+    全部里设的进「全部壁纸」；打开时把选中项对准当前桌面壁纸，
+    杜绝因视图记忆项不同导致点托盘就换壁纸。
+  * 清理迭代残留：删除死函数 current_is_favorite、合并重复的收藏判断，
+    移除旧浏览器画廊遗留的 /、/index.html、/view 死接口（单测改验 404）。
+
+ -- LitheScape <maintainer@lithescape.local>  Sun, 29 Nov 2026 02:10:00 +0800
+
 lithescape (0.2.25) unstable; urgency=medium
 
   * 修复「全部壁纸 / 我的收藏」切换时壁纸乱跳：每个视图按壁纸 id 各自记住选中项，

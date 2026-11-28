@@ -1138,7 +1138,9 @@ class Gallery(QWidget):
         self.applying = True
         ok = False
         try:
-            j = http_json("/set/%d?quiet=1" % it.get("i"))
+            # 带上当前视图，主程序据此记住壁纸是在「全部」还是「收藏」设的，
+            # 托盘左键点击时就能打开对应视图。
+            j = http_json("/set/%d?quiet=1&view=%s" % (it.get("i"), self.view))
             ok = bool(j.get("ok"))
             if ok:
                 self.last_applied = it.get("i")
@@ -1221,7 +1223,7 @@ class Gallery(QWidget):
         y = max(gap, bottom - self.height() - gap - frame_top)
         self.move(x, y)
 
-    def show_gallery(self, view):
+    def show_gallery(self, view, cur_wall_id=-1):
         # 先处理视图切换（按壁纸 id 记住旧视图、恢复新视图选中项），
         # 让后续刷新与渲染都基于目标视图，避免先闪到旧壁纸再切回来。
         view_changed = view != self.view
@@ -1239,6 +1241,11 @@ class Gallery(QWidget):
         else:
             # 内容没变：只把当前缩略图滚进视野，不再重建控件/重载图片。
             self._scroll_cur_thumb()
+        # 托盘唤起时把选中项对准当前桌面壁纸；这样 _render 触发的 apply_current
+        # 不会把壁纸改成「该视图上次选中的那张」。仅当目标视图包含这张壁纸时
+        # 才定位（收藏视图里没有它时保持视图自己的记忆项，不乱跳）。
+        if cur_wall_id >= 0:
+            self._focus_wallpaper(cur_wall_id)
         # 直接定位 + 显示，不再用 60ms 延迟等 WM：无框窗口 frame 偏移固定，
         # 进程启动时已采样工作区，定位无需 fork；下一次事件循环再校准一次即可。
         self._place_window()
@@ -1262,6 +1269,25 @@ class Gallery(QWidget):
         self._focus_grace_until = time.monotonic() + 0.09
         if not self.focus_timer.isActive():
             self.focus_timer.start(50)
+
+    def _focus_wallpaper(self, wall_id):
+        """把当前视图的选中项对准指定壁纸 id（若在该视图内），并同步记忆。"""
+        v = self.visible()
+        idx = next((k for k, x in enumerate(v) if x.get("i") == wall_id), -1)
+        if idx < 0:
+            return
+        if idx == self.cur:
+            # 已经对准当前壁纸：只需同步记忆，不必重复渲染
+            self._remember_cur()
+            return
+        self.cur = idx
+        self._remember_cur()
+        self._render_thumbs()
+        self._load_main()
+        self._scroll_cur_thumb()
+        # 让 last_applied 与当前壁纸对齐：目标就是当前壁纸，重设也是同一张，
+        # 桌面视觉不变；同时避免下次切到别张时被误判成「刚应用过」。
+        QTimer.singleShot(0, self.apply_current)
 
     def _is_active(self):
         aw = QApplication.activeWindow()
@@ -1359,7 +1385,14 @@ class Gallery(QWidget):
         for line in raw.splitlines():
             parts = line.split("\t")
             if parts[0] == "show":
-                self.show_gallery(parts[1] if len(parts) > 1 else "all")
+                view = parts[1] if len(parts) > 1 else "all"
+                cur_id = -1
+                if len(parts) > 2:
+                    try:
+                        cur_id = int(parts[2])
+                    except ValueError:
+                        pass
+                self.show_gallery(view, cur_id)
             elif parts[0] == "quit":
                 QTimer.singleShot(0, self.app.quit)
 

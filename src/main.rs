@@ -157,7 +157,7 @@ async fn main() -> zbus::Result<()> {
         if let Ok(port) = gallery::start(shared.clone()) {
             *shared.gallery_port.lock().unwrap() = port;
             eprintln!("[info] 画廊演示服务 127.0.0.1:{port}");
-            gallery::open(port, false);
+            gallery::open(port, false, -1);
             std::thread::sleep(std::time::Duration::from_secs(600));
         }
         return Ok(());
