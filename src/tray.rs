@@ -295,8 +295,10 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             });
         }
         ID_PREVIEW | ID_FAVORITES => {
-            let favorites = id == ID_FAVORITES;
-            let label = if favorites { "壁纸收藏" } else { "壁纸画廊" };
+            // 「壁纸收藏」菜单固定进收藏；左键点托盘则跟随当前壁纸的设置来源——
+            // 收藏里设的就进收藏，全部壁纸里设的就进全部。
+            let favorites = id == ID_FAVORITES || crate::config::current_wallpaper_view_is_fav();
+            let label = if id == ID_FAVORITES { "壁纸收藏" } else { "壁纸画廊" };
             let port = shared.gallery_port.lock().map(|p| *p).unwrap_or(0);
             if port == 0 {
                 bing::notify(label, "画廊服务未启动，请重启程序");
@@ -317,7 +319,7 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                     let _ = crate::gallery::ensure_large(item);
                 }
             });
-            crate::gallery::open(port, favorites);
+            crate::gallery::open(port, favorites, state.current_index);
         }
         ID_STORY => {
             if let Some(meta) = state.meta.get(&idx.to_string()) {
