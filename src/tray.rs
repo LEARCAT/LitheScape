@@ -560,9 +560,15 @@ pub fn spawn_favorite_rotation(shared: Shared) {
         }
         let now = chrono::Local::now().timestamp();
         let last = fav_cfg.last_switch.parse::<i64>().unwrap_or(0);
-        // 从未切换过（刚开启）立即执行；否则按到期时间判断
+        // 勾选时只记配置、不立即换壁纸：没有计时起点就补齐并跳过，
+        // 等到用户选定的间隔到期才切第一张。
+        if last == 0 {
+            fav_cfg.last_switch = now.to_string();
+            save_fav_slideshow(&fav_cfg);
+            continue;
+        }
         let interval_secs = fav_slideshow_secs(&fav_cfg).min(i64::MAX as u64) as i64;
-        if last > 0 && now.saturating_sub(last) < interval_secs {
+        if now.saturating_sub(last) < interval_secs {
             continue;
         }
         if !shared.begin_busy() {
