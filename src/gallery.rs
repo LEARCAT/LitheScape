@@ -335,10 +335,9 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             json.as_bytes(),
         );
     } else if path == "/favcfg/set" {
-        // 保存收藏自动更换设置；首次开启时立即切到一张收藏壁纸，
-        // 让程序进入「收藏壁纸」状态，之后轮播线程才会接管。
+        // 保存收藏自动更换设置。勾选/改时间都只记配置，不立即换壁纸：
+        // 计时起点设为当前时刻，轮播线程按用户选定的间隔到期后才切第一张。
         let mut c = crate::config::load_fav_slideshow();
-        let was_enabled = c.enabled;
         if let Some(v) = query_param(&query, "enabled") {
             c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
         }
@@ -357,10 +356,11 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                 c.unit = v;
             }
         }
-        crate::config::save_fav_slideshow(&c);
-        if c.enabled && !was_enabled {
-            crate::tray::start_favorite_rotation();
+        // 首次开启时补上计时起点，避免轮播线程把「从未切换过」当成立即到期。
+        if c.enabled && c.last_switch.is_empty() {
+            c.last_switch = chrono::Local::now().timestamp().to_string();
         }
+        crate::config::save_fav_slideshow(&c);
         let json = serde_json::json!({
             "ok": true,
             "enabled": c.enabled,
@@ -555,6 +555,28 @@ mod tests {
         assert!(resp.contains("\"enabled\""));
         assert!(resp.contains("\"interval\""));
         assert!(resp.contains("\"unit\""));
+    }
+
+    #[test]
+    fn favorite_rotation_waits_for_interval() {
+        // 勾选「自动更换」只记配置 + 设计时起点，绝不立即换壁纸；
+        // 轮播线程也不再有「从未切换过就立即执行」的分支。
+        let src = include_str!("gallery.rs");
+        let start = src.find("path == \"/favcfg/set\"").unwrap();
+        let end = src.find("} else if path == \"/data\"").unwrap();
+        let route = &src[start..end];
+        assert!(!route.contains("start_favorite_rotation"),
+                "勾选时不应立即切换壁纸");
+        assert!(route.contains("last_switch.is_empty()"),
+                "首次开启应补计时起点");
+
+        let tray = include_str!("tray.rs");
+        let loop_start = tray.find("pub fn spawn_favorite_rotation").unwrap();
+        let rotation = &tray[loop_start..];
+        assert!(!rotation.contains("从未切换过"),
+                "轮播线程不应有首次立即执行的分支");
+        assert!(rotation.contains("last == 0"),
+                "无计时起点时应补当前时间并跳过");
     }
 
     #[test]
