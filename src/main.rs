@@ -294,6 +294,12 @@ async fn main() -> zbus::Result<()> {
         Err(e) => eprintln!("[warn] 找不到 StatusNotifierWatcher: {e}"),
     }
 
+    // 开机时把收藏轮播的计时基准对齐到「当前实际壁纸 + 当前时刻」。
+    // 否则关机/休眠的时长会被算进间隔，轮播线程开机一启动就误判到期，
+    // 立刻把壁纸切成旧基准指向的收藏，随后又被用户/启动逻辑纠正回来，
+    // 表现为「开机壁纸闪一下又变回去」。从本次启动重新计时即可避免。
+    bing::sync_rotation_baseline(&config::load_state().last_date);
+
     tray::spawn_preview_loader(shared.clone());
     // 启动即切今日壁纸（后台线程，不阻塞托盘）
     tray::spawn_startup_apply(shared.clone());
