@@ -97,7 +97,14 @@ fn json_deb_url(text: &str) -> Option<String> {
 
 /// 探测最新 Release：对齐 LitheZones —— Gitee 为主（版本 + deb 地址），
 /// GitHub 只作双保险；两侧都取不到 deb 时按约定拼 Gitee 标准下载路径。
-pub fn check(current: &str) -> Option<Release> {
+/// 检查结果：release 为 Some 表示有新版；remote_version 是远端 tag 版本（拿不到为 None）。
+/// 用于区分「已是最新」与「网络不可达」，两者在 prepare_update 里提示不同。
+struct CheckOutcome {
+    release: Option<Release>,
+    remote_version: Option<String>,
+}
+
+fn check_with_status(current: &str) -> CheckOutcome {
     let github = http_get(&github_latest(), 25).and_then(|t| {
         let root: Value = serde_json::from_str(&t).ok()?;
         let tag = root.get("tag_name")?.as_str()?;
@@ -126,6 +133,11 @@ pub fn check(current: &str) -> Option<Release> {
         })
     });
 
+    // 远端版本号：优先 Gitee（国内可达性好），其次 GitHub。
+    let remote_version = gitee
+        .as_ref()
+        .or(github.as_ref())
+        .map(|r| r.version.clone());
     let mut release = match (gitee, github) {
         (Some(gt), gh) => {
             let mut r = gt;
@@ -135,7 +147,12 @@ pub fn check(current: &str) -> Option<Release> {
             r
         }
         (None, Some(gh)) => gh,
-        (None, None) => return None,
+        (None, None) => {
+            return CheckOutcome {
+                release: None,
+                remote_version: None,
+            }
+        }
     };
     if release.deb_url.is_none() {
         let v = &release.version;
@@ -143,11 +160,15 @@ pub fn check(current: &str) -> Option<Release> {
             "https://gitee.com/{GITEE_REPO}/releases/download/v{v}/lithescape_{v}_amd64.deb"
         ));
     }
-    if is_newer(&release.version, current) {
-        Some(release)
-    } else {
-        None
+    let has_new = is_newer(&release.version, current);
+    CheckOutcome {
+        release: if has_new { Some(release) } else { None },
+        remote_version,
     }
+}
+
+pub fn check(current: &str) -> Option<Release> {
+    check_with_status(current).release
 }
 
 /// 启动时静默检查一次：只有确实发现新版本才返回提示文案。
@@ -198,31 +219,19 @@ fn format_update_hint(release: &Release) -> String {
     }
 }
 
-/// 缓存目录：~/.cache/lithescape/。
+/// 缓存目录：~/.cache/lithescape/。与 config::home_dir 共用同一 HOME 回退规则，
+/// 不再硬编码开发者本机路径。
 fn cache_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/LEARCAT".to_string());
-    let dir = PathBuf::from(home).join(".cache/lithescape");
+    let dir = crate::config::home_dir().join(".cache/lithescape");
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
 
-/// 从 curl `-#` 进度输出里解析百分比。
-/// 进度行形如 "#####          52.6%"，以 \r 刷新；取出现的最后一个百分比。
-fn parse_curl_percent(chunk: &str) -> Option<u32> {
-    let mut last = None;
-    for token in chunk.split_whitespace() {
-        if let Some(num) = token.strip_suffix('%') {
-            if let Ok(v) = num.parse::<f32>() {
-                last = Some(v.round() as u32);
-            }
-        }
-    }
-    last
-}
-
 /// 下载 deb 到缓存目录，返回本地路径。
-/// progress: 可选进度回调（0-100），用于通知栏原地更新下载进度。
-pub fn download(release: &Release, mut progress: Option<&mut dyn FnMut(u32)>) -> Result<PathBuf, String> {
+/// 早期版本支持 curl 进度回调，但 deepin 通知中心不渲染进度条，调用方
+/// 早已改成只传 None；进度解析链是残留代码，且 piped stderr 无人读取时
+/// 有管道写满阻塞的风险，这里改为直接丢弃 stderr。
+pub fn download(release: &Release) -> Result<PathBuf, String> {
     let url = release
         .deb_url
         .as_ref()
@@ -251,7 +260,7 @@ pub fn download(release: &Release, mut progress: Option<&mut dyn FnMut(u32)>) ->
         let mut child = Command::new("curl")
             .args([
                 "-fL",
-                "-#",
+                "--silent", "--show-error",
                 "--connect-timeout",
                 "10",
                 "--max-time",
@@ -260,49 +269,10 @@ pub fn download(release: &Release, mut progress: Option<&mut dyn FnMut(u32)>) ->
                 &tmp.to_string_lossy(),
                 candidate,
             ])
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("调用 curl 下载失败: {e}"))?;
 
-        // 读 stderr 进度（curl 用 \r 刷新），解析百分比并节流回调
-        let has_progress = progress.is_some();
-        if has_progress {
-            if let Some(stderr) = child.stderr.as_mut() {
-                use std::io::Read;
-                let mut buf = [0u8; 4096];
-                let mut acc = String::new();
-                let mut last_report: Option<u32> = None;
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            if let Some(pct) = parse_curl_percent(&acc) {
-                                // 只在整数百分比变化时回调，避免刷屏
-                                if last_report != Some(pct) {
-                                    last_report = Some(pct);
-                                    if let Some(cb) = progress.as_mut() {
-                                        cb(pct);
-                                    }
-                                }
-                            }
-                            // 控制累加串长度，只保留尾部片段
-                            if acc.len() > 8192 {
-                                acc = acc
-                                    .chars()
-                                    .rev()
-                                    .take(1024)
-                                    .collect::<String>()
-                                    .chars()
-                                    .rev()
-                                    .collect();
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
         let status = child.wait().map_err(|e| format!("等待 curl 结束失败: {e}"))?;
         if status.success() {
             ok = true;
@@ -385,21 +355,22 @@ pub fn install(path: &PathBuf) -> (InstallOutcome, String) {
 /// 供托盘菜单调用：只检查 + 下载，不安装。
 /// 返回 (通知文案, 下载好的 deb 路径)。主循环收到路径后先退出旧版，
 /// 再由退出清理段拉起 --apply-update 助手，避免"旧版运行中就替换二进制"。
-/// progress: 下载进度回调（0-100），供通知栏原地更新。
-pub fn prepare_update(
-    current: &str,
-    progress: Option<&mut dyn FnMut(u32)>,
-) -> (String, Option<PathBuf>) {
-    let release = match check(current) {
+pub fn prepare_update(current: &str) -> (String, Option<PathBuf>) {
+    let outcome = check_with_status(current);
+    let release = match outcome.release {
         Some(r) => r,
         None => {
-            return (
-                "当前已是最新版本，或暂时无法连接更新服务器".to_string(),
-                None,
-            )
+            // 参考短剧猫提示模板：确认已是最新时带出当前版本号；
+            // 仅在连远端版本都拿不到时，才提示网络不可达。
+            let msg = if outcome.remote_version.is_some() {
+                format!("已是最新版本 v{current}")
+            } else {
+                "暂时无法连接更新服务器".to_string()
+            };
+            return (msg, None);
         }
     };
-    match download(&release, progress) {
+    match download(&release) {
         Ok(p) => (
             format!("已下载新版本 {}，即将退出旧版并安装", release.version),
             Some(p),
@@ -487,17 +458,6 @@ mod tests {
     }
 
     #[test]
-    fn curl_percent_parsing() {
-        // curl -# 用 \r 刷新，形如 "#####     52.6%\r#########  100.0%"
-        assert_eq!(parse_curl_percent("###          52.6%"), Some(53));
-        assert_eq!(parse_curl_percent("\r#########  100.0%"), Some(100));
-        assert_eq!(parse_curl_percent("#=#=#"), None);
-        // 取最后一个百分比
-        assert_eq!(parse_curl_percent("  20.0%\r  87.3%"), Some(87));
-        assert_eq!(parse_curl_percent(""), None);
-    }
-
-    #[test]
     fn update_hint_mentions_menu() {
         let r = Release {
             version: "0.1.3".into(),
@@ -509,6 +469,20 @@ mod tests {
         assert!(hint.contains("「软件更新」"));
         assert!(hint.contains("启动时检查更新"));
         assert!(!hint.contains("。。"));
+    }
+
+    #[test]
+    fn up_to_date_hint_follows_shortdramacat_template() {
+        // 参考短剧猫「已是最新版本 v%s」：确认已是最新时提示带当前版本号，
+        // 网络不可达才用另一句文案，二者不可混淆。
+        let src = include_str!("updater.rs");
+        let start = src.find("pub fn prepare_update").unwrap();
+        let end = src.find("pub fn installed_version").unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("已是最新版本 v{current}"),
+                "已是最新时须带出当前版本号");
+        assert!(body.contains("outcome.remote_version.is_some()"),
+                "须据远端版本是否可达区分两种提示");
     }
 }
 
