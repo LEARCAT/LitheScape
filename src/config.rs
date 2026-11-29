@@ -139,8 +139,8 @@ fn is_favorite_from(st: &State) -> bool {
     !st.last_date.is_empty() && is_favorite(&st.last_date)
 }
 
-/// is_favorite_mode 的无 IO 版本，供已有 State 复用。
-fn is_favorite_mode_from(st: &State) -> bool {
+/// is_favorite_mode 的无 IO 版本，供已有 State 复用（tray 轮播线程也用它避免重复读盘）。
+pub(crate) fn is_favorite_mode_from(st: &State) -> bool {
     if !st.wallpaper_mode.is_empty() {
         return st.wallpaper_mode == "favorite";
     }
@@ -274,10 +274,12 @@ pub fn save_history(items: &[HistoryItem]) {
 }
 
 /// 把新拉取的壁纸合并进归档：按 enddate 去重，按日期倒序（最新在前），
-/// 超过 HISTORY_MAX 的旧记录丢弃。返回是否有变化。
+/// 超过 HISTORY_MAX 的旧记录丢弃。内容真正变化才写盘——每小时的预览加载器也会
+/// 调用它，旧实现无论有无新壁纸都重写 history.json，白白产生磁盘 IO 并让
+/// gallery 侧的文件戳缓存误判失效。返回是否有变化。
 pub fn merge_history(fresh: Vec<HistoryItem>) -> bool {
     let mut all = load_history();
-    let before = all.len();
+    let before = serde_json::to_string(&all).unwrap_or_default();
     // 用 enddate 作键：新数据覆盖同日期旧数据
     for item in fresh {
         if item.meta.enddate.is_empty() {
@@ -294,8 +296,11 @@ pub fn merge_history(fresh: Vec<HistoryItem>) -> bool {
     if all.len() > HISTORY_MAX {
         all.truncate(HISTORY_MAX);
     }
-    let changed = all.len() != before || all.iter().any(|h| h.meta.enddate.is_empty());
-    save_history(&all);
+    let after = serde_json::to_string(&all).unwrap_or_default();
+    let changed = before != after;
+    if changed {
+        save_history(&all);
+    }
     changed
 }
 
