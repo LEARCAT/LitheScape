@@ -6,24 +6,30 @@
 视觉样式对齐早期浏览器版（gallery.rs 内嵌 HTML/CSS），配色/圆角/阴影/对齐一致。
 
 进程间通信：监听 127.0.0.1:<ctrl_port> 的 QTcpServer，Rust 点托盘时发一行命令：
-    show\tall      显示并切到「全部壁纸」
+    show\tall      显示并切到「每日壁纸」（必应壁纸）
     show\tfav      显示并切到「我的收藏」
     quit           退出进程
 窗口失焦即 hide()（保留图片在内存），再点托盘 show() 唤回，毫秒级。
 """
 import sys
+import re
 import json
+import os
 import time
+from datetime import date
 import urllib.request
 import subprocess
-from PyQt5.QtCore import Qt, QTimer, QUrl, QRect, QRectF, QPoint, QPointF, QEvent, pyqtSignal
+from PyQt5.QtCore import (
+    Qt, QTimer, QUrl, QRect, QRectF, QPoint, QPointF, QEvent, pyqtSignal, QProcess, QObject,
+    QRunnable, QThreadPool,
+)
 from PyQt5.QtGui import (
-    QPixmap, QColor, QDesktopServices, QIcon,
+    QPixmap, QImage, QColor, QDesktopServices, QIcon, QCursor,
     QPainter, QPainterPath, QPen, QBrush, QFont,
 )
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
-    QScrollArea, QGraphicsDropShadowEffect, QComboBox, QFrame,
+    QScrollArea, QGraphicsDropShadowEffect, QComboBox, QFrame, QGridLayout,
 )
 from PyQt5.QtNetwork import QTcpServer, QHostAddress
 
@@ -37,8 +43,8 @@ LIGHT = {
     "btn": "#f4f6f8", "btn_hover": "#e7ebef", "thumb": "#e8ecf0",
     "navbg": (255, 255, 255, 220),
     "shadow": (20, 30, 45, 42),
-    "fav": "#b8860b", "favbg": "#fff6d9", "favborder": "#e8c766",
-    "ok": "#16a34a",
+    # 导入卡虚线框 + 加号：比 muted 浅、偏冷灰蓝，与画廊主色更协调。
+    "addcard": "#aeb9c4", "addcard_fill": "#f4f7f9",
 }
 DARK = {
     "bg": "#111318", "surface": "#1b1e24", "text": "#e8eaed", "muted": "#9aa0a8",
@@ -46,18 +52,22 @@ DARK = {
     "btn": "#262a31", "btn_hover": "#333842", "thumb": "#2a2e35",
     "navbg": (24, 26, 31, 210),
     "shadow": (0, 0, 0, 150),
-    "fav": "#ffd166", "favbg": "#3a321f", "favborder": "#8a6d2f",
-    "ok": "#4ade80",
+    "addcard": "#596672", "addcard_fill": "#22272e",
 }
 
-# 宽度与旧版一致保持 620；自绘标题栏占 40px，高度补回 40px，
-# 让大图恢复到旧版「宽度铺满、左右只留 10px」的比例，默认显示 6 张缩略图。
-WIN_W, WIN_H = 620, 560
-# 与旧版浏览器画廊完全一致的小窗左右留白。
+# 窗口宽度 400；缩略图三行、每行 4 张。
+# 高度按内容收紧：标题栏 32 + 大图(16:9 按宽 380 → 约 213，四边各留 GUTTER)
+# + 底部栏 262 ≈ 527，避免大图上下空出大片留白。
+WIN_W, WIN_H = 400, 527
+# 小窗左右留白。
 GUTTER = 10
-# 缩略图行：旧版为 92px 左右、间距 10px，600px 可用宽度正好 6 张。
+# 缩略图网格：每行固定 4 张、固定显示 3 行，间距 10px。
 THUMB_GAP = 10
-THUMB_IDEAL = 100
+THUMB_COLS = 4
+THUMB_ROWS = 3
+# 只给视口前后各一行预加载缩略图：收藏上百张时不再一次性读几百 MB 原图。
+THUMB_BUFFER_ROWS = 1
+THUMB_DISK_CACHE = os.path.expanduser("~/.cache/lithescape/thumbs")
 # 自动更换：勾选框单独控制开关，下拉只保留时间预设，不再塞「从不」。
 # (显示文字, 间隔, 单位)
 FOV_PRESETS = [
@@ -78,6 +88,12 @@ def http_get(path, timeout=6):
 
 def http_json(path, timeout=6):
     return json.loads(http_get(path, timeout).decode("utf-8"))
+
+
+def _thumb_cache_path(key):
+    """缩略图磁盘缓存：按壁纸 id 命名，二次打开收藏夹无需重读大原图。"""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", key)[:80]
+    return os.path.join(THUMB_DISK_CACHE, "qt_%s.jpg" % safe)
 
 
 def heart_shape(size):
@@ -226,7 +242,6 @@ class ThumbCard(QWidget):
             # cover：按 16:9 容器比例裁剪居中
             pm = self.pm
             ratio = max(w / pm.width(), h / pm.height())
-            sw, sh = pm.width() * ratio, pm.height() * ratio
             src = QRect(int((pm.width() - w / ratio) / 2), int((pm.height() - h / ratio) / 2),
                         int(w / ratio), int(h / ratio))
             p.save()
@@ -247,7 +262,7 @@ class ThumbCard(QWidget):
         fs = max(10, min(14, int(w * 0.16)))
         geo = heart_shape(fs - 2)
         p.save()
-        p.translate(w - fs - 5, h - fs - 4)
+        p.translate(w - fs - 2, h - fs - 2)
         if self.fav:
             p.setBrush(QBrush(QColor("#ffffff")))
         else:
@@ -267,21 +282,232 @@ class ThumbCard(QWidget):
             return
         # 右下角心形区域点收藏，其余点切图
         fs = max(10, min(14, int(self.width() * 0.16)))
-        hx, hy = self.width() - fs - 5, self.height() - fs - 4
+        hx, hy = self.width() - fs - 2, self.height() - fs - 2
         if hx <= pos.x() <= hx + fs and hy <= pos.y() <= hy + fs:
             self.on_fav()
         else:
             self.on_click()
 
 
+class ThumbLoadSignals(QObject):
+    """后台缩略图加载的信号载体（QRunnable 不是 QObject，需独立承载信号）。"""
+    loaded = pyqtSignal(str, int, object)   # (key, gen, QImage)
+
+
+class ThumbLoadTask(QRunnable):
+    """在线程池里下载并解码缩略图，产出小 QImage，通过信号回传主线程。
+
+    QPixmap 只能在 GUI 线程使用，所以后台只做 HTTP + QImage 解码/缩放，
+    主线程收到 QImage 后再转 QPixmap 填充卡片。这样大量图片时主线程零阻塞。
+    """
+
+    def __init__(self, idx, key, gen, tw, signals):
+        super().__init__()
+        self.idx = idx
+        self.key = key
+        self.gen = gen
+        self.tw = tw
+        self.signals = signals
+        self.setAutoDelete(True)
+
+    def run(self):
+        empty = QImage()
+        cache_path = _thumb_cache_path(self.key)
+        # 命中磁盘缓存时直接回填，不再读几百 MB 的原图。
+        try:
+            cached = QImage(cache_path)
+            if not cached.isNull() and cached.width() >= 48:
+                self.signals.loaded.emit(self.key, self.gen, cached)
+                return
+        except Exception:
+            pass
+        try:
+            data = http_get("/img/%d.jpg" % self.idx, timeout=15)
+            img = QImage()
+            if not img.loadFromData(data):
+                self.signals.loaded.emit(self.key, self.gen, empty)
+                return
+            th = max(1, int(self.tw * 9 / 16))
+            small = img.scaled(self.tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            # 缓存缩略图本身（约几 KB），下次启动/切视图无需重读原图。
+            try:
+                os.makedirs(THUMB_DISK_CACHE, exist_ok=True)
+                tmp = cache_path + ".tmp"
+                if small.save(tmp, "JPEG", 85):
+                    os.replace(tmp, cache_path)
+            except Exception:
+                pass
+            self.signals.loaded.emit(self.key, self.gen, small)
+        except Exception:
+            # 失败也要发信号，让主线程清掉 in-flight 标记，下次弹窗可重试。
+            self.signals.loaded.emit(self.key, self.gen, empty)
+
+
+class NativeFileDialog(QObject):
+    """调用 deepin 系统原生文件对话框（dde-file-dialog）一次多选。
+
+    本机 dxcb 平台插件与 PyQt5 内置 Qt 库版本不匹配，QFileDialog 的原生通道失效，
+    弹出的会是 Qt 自绘对话框。deepin 文件管理器提供 DBus 原生对话框接口，
+    这里直接走该接口，弹的是真正的系统文件管理器窗口（带左侧目录树）。
+    用 QProcess 异步跑 gdbus monitor 监听 finished 信号，不阻塞 Qt 事件循环。
+    """
+    filesSelected = pyqtSignal(list)
+    cancelled = pyqtSignal()
+
+    DEST = "com.deepin.filemanager.filedialog"
+    MGR = "/com/deepin/filemanager/filedialogmanager"
+    MGR_IF = "com.deepin.filemanager.filedialogmanager"
+    DLG_IF = "com.deepin.filemanager.filedialog"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.monitor = None
+        self.dialog_path = None
+        self.key = None
+        self._done = False
+
+    @staticmethod
+    def _call(path, method, *args, timeout=8):
+        cmd = ["gdbus", "call", "--session", "--dest", NativeFileDialog.DEST,
+               "--object-path", path, "--method", method] + list(args)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return r.stdout.strip(), r.stderr.strip()
+        except Exception as e:
+            return "", str(e)
+
+    @staticmethod
+    def _gv(s):
+        # gdbus 返回形如 (objectpath '/com/...',)，取出路径
+        m = re.search(r"objectpath '([^']+)'", s)
+        return m.group(1) if m else s.strip("'() ")
+
+    def open(self, title="选择本地壁纸（可多选）", directory=""):
+        import re as _re
+        self._done = False
+        self._sigbuf = ""
+        self.key = "lithescape_%d" % (int(time.time() * 1000) % 100000000)
+        self.monitor = QProcess(self)
+        self.monitor.setProcessChannelMode(QProcess.MergedChannels)
+        self.monitor.readyRead.connect(self._on_signal)
+        self.monitor.start("gdbus", ["monitor", "--session", "--dest", self.DEST])
+        # 监听进程起来后再建对话框
+        QTimer.singleShot(300, self._create_and_show)
+
+    def _create_and_show(self):
+        out, err = self._call(self.MGR, self.MGR_IF + ".createDialog", "'%s'" % self.key)
+        if not out:
+            self._finish(None, "创建原生对话框失败：%s" % err)
+            return
+        self.dialog_path = self._gv(out)
+        # Qt QFileDialog::FileMode: ExistingFiles = 3（多选文件）
+        self._call(self.dialog_path, self.DLG_IF + ".setFileMode", "3")
+        self._call(self.dialog_path, self.DLG_IF + ".setWindowTitle", "'%s'" % "选择本地壁纸（可多选）")
+        self._call(self.dialog_path, self.DLG_IF + ".setAllowMixedSelection", "false")
+        # 设置文件类型过滤（nameFilters 是 DBus property）
+        try:
+            filters = "['*.jpg','*.jpeg','*.png','*.bmp','*.webp']"
+            self._call(self.dialog_path, "org.freedesktop.DBus.Properties.Set",
+                       "'%s'" % self.DLG_IF, "'nameFilters'", filters)
+        except Exception:
+            pass
+        self._call(self.dialog_path, self.DLG_IF + ".show")
+
+    def _on_signal(self):
+        if self._done or self.monitor is None:
+            return
+        data = self._sigbuf + bytes(self.monitor.readAll()).decode("utf-8", "ignore")
+        self._sigbuf = data
+        if "finished" not in data and "accepted" not in data and "rejected" not in data:
+            return
+        # accepted() 信号是 accept 的可靠标志；finished(1) 也可，但多读几行更稳
+        flat = data.replace(" ", "")
+        accepted = (".accepted()" in flat) or ("finished(1," in flat)
+        self._done = True
+        if accepted and self.dialog_path:
+            out, _ = self._call(self.dialog_path, self.DLG_IF + ".selectedFiles")
+            paths = self._parse_string_list(out)
+            if paths:
+                self.filesSelected.emit(paths)
+            else:
+                self.cancelled.emit()
+        else:
+            self.cancelled.emit()
+        self._cleanup()
+
+    @staticmethod
+    def _parse_string_list(out):
+        # gdbus 返回 (['/path/a.jpg', '/path/b.png'],)
+        m = re.search(r"\[(.*)\]", out, re.S)
+        if not m:
+            return []
+        return re.findall(r"'([^']*)'", m.group(1))
+
+    def _finish(self, paths, err=""):
+        self._done = True
+        if paths:
+            self.filesSelected.emit(paths)
+        else:
+            self.cancelled.emit()
+        self._cleanup()
+
+    def _cleanup(self):
+        if self.dialog_path:
+            self._call(self.MGR, self.MGR_IF + ".destroyDialog", "'%s'" % self.dialog_path)
+        if self.monitor is not None:
+            try:
+                self.monitor.kill()
+            except Exception:
+                pass
+            self.monitor = None
+        self.dialog_path = None
+
+
+class AddThumbCard(QWidget):
+    """收藏页末尾的导入卡：虚线图片框 + 中央 + 号，点击导入本地壁纸。"""
+
+    def __init__(self, c, on_click):
+        super().__init__()
+        self.c = c
+        self.on_click = on_click
+        self._press_pos = None
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 5, 5)
+        p.fillPath(path, QBrush(QColor(self.c["addcard_fill"])))
+        pen = QPen(QColor(self.c["addcard"]), 1.3, Qt.DashLine)
+        p.setPen(pen)
+        p.drawPath(path)
+        # 中央 + 号
+        cx, cy = w / 2.0, h / 2.0
+        arm = max(8, int(min(w, h) * 0.22))
+        p.setPen(QPen(QColor(self.c["addcard"]), 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+        p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+
+    def mousePressEvent(self, e):
+        self._press_pos = e.pos()
+
+    def mouseReleaseEvent(self, e):
+        pos = getattr(self, "_press_pos", None)
+        self._press_pos = None
+        if pos is None or (e.pos() - pos).manhattanLength() > 6:
+            return
+        self.on_click()
+
+
 class ThumbScrollArea(QScrollArea):
-    """缩略图横向滚动：滚轮横滚 + 左键拖动任意缩略图 + 触摸屏滑动。"""
+    """缩略图纵向滚动：缩略图改为两排网格后，滚轮/拖动/触摸均沿纵向切换。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._press_pos = None
         self._dragging = False
-        self._touch_x = None
+        self._touch_y = None
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.viewport().setAttribute(Qt.WA_AcceptTouchEvents, True)
@@ -293,17 +519,16 @@ class ThumbScrollArea(QScrollArea):
         return obj.mapTo(self.viewport(), QPoint(int(pos.x()), int(pos.y())))
 
     def _scroll_by(self, delta):
-        bar = self.horizontalScrollBar()
+        bar = self.verticalScrollBar()
         if bar.maximum() > 0:
             bar.setValue(bar.value() - int(delta))
 
     @staticmethod
     def _wheel_delta(e):
-        """鼠标滚轮/触摸板统一取横向位移：优先像素位移，其次角度位移。"""
+        """鼠标滚轮/触摸板统一取纵向位移：优先像素位移的 y，其次角度位移的 y。"""
         pixel = e.pixelDelta()
-        px = pixel.x() if pixel.x() else pixel.y()
-        if px:
-            return px
+        if pixel.y():
+            return pixel.y()
         return e.angleDelta().y()
 
     def wheelEvent(self, e):
@@ -317,7 +542,7 @@ class ThumbScrollArea(QScrollArea):
     def eventFilter(self, obj, e):
         # 关键：鼠标/触摸事件通常发给缩略图卡片，不再只监听 viewport，
         # 否则卡片吃掉了事件，拖动和滚轮看起来就像没实现。
-        if obj is self.viewport() or isinstance(obj, ThumbCard):
+        if obj is self.viewport() or isinstance(obj, ThumbCard) or isinstance(obj, AddThumbCard):
             t = e.type()
             if t == QEvent.Wheel:
                 delta = self._wheel_delta(e)
@@ -327,14 +552,14 @@ class ThumbScrollArea(QScrollArea):
             if t == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
                 self._press_pos = self._map_pos(obj, e.pos())
                 self._dragging = False
-                return False  # 让 ThumbCard 仍能收到按下，用于后续点击判定
+                return False  # 让卡片仍能收到按下，用于后续点击判定
             if t == QEvent.MouseMove and self._press_pos is not None:
                 pos = self._map_pos(obj, e.pos())
-                dx = pos.x() - self._press_pos.x()
-                if abs(dx) > 3:
+                dy = pos.y() - self._press_pos.y()
+                if abs(dy) > 3:
                     self._dragging = True
                 if self._dragging:
-                    self._scroll_by(dx)
+                    self._scroll_by(dy)
                     self._press_pos = pos
                     return True  # 拖动中不再传给卡片
             if t == QEvent.MouseButtonRelease and self._press_pos is not None:
@@ -344,28 +569,28 @@ class ThumbScrollArea(QScrollArea):
                 return was_dragging  # 拖动过则吞掉 release，避免误切图/误收藏
             if t in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
                 pts = e.touches()
-                x = self._map_pos(obj, pts[0].pos()).x() if pts else None
+                y = self._map_pos(obj, pts[0].pos()).y() if pts else None
                 if t == QEvent.TouchBegin:
-                    self._touch_x = x
+                    self._touch_y = y
                     return True
-                if t == QEvent.TouchUpdate and x is not None and self._touch_x is not None:
-                    self._scroll_by(x - self._touch_x)
-                    self._touch_x = x
+                if t == QEvent.TouchUpdate and y is not None and self._touch_y is not None:
+                    self._scroll_by(y - self._touch_y)
+                    self._touch_y = y
                     return True
                 if t == QEvent.TouchEnd:
-                    self._touch_x = None
+                    self._touch_y = None
                     return True
         return super().eventFilter(obj, e)
 
 
 class WinButton(QPushButton):
-    """自绘标题栏按钮：30px 命中区，图标大小与 40px 标题栏协调。"""
+    """自绘标题栏按钮：默认 26px 命中区，与 32px 标题栏垂直居中对齐。"""
 
-    def __init__(self, kind, parent=None):
+    def __init__(self, kind, parent=None, size=26):
         super().__init__(parent)
         self.kind = kind
         self.c = LIGHT
-        self.setFixedSize(30, 30)
+        self.setFixedSize(size, size)
         self.setCursor(Qt.ArrowCursor)
         self.setToolTip("最小化" if kind == "min" else "关闭")
 
@@ -488,8 +713,10 @@ class Gallery(QWidget):
         # 全部壁纸与我的收藏是两个不同的列表，共用同一个 cur 位置会在切标签时
         # 指到另一张壁纸，导致预览与桌面壁纸乱跳。
         self.cur_id = {"all": None, "fav": None}
-        self.pix_cache = {}      # index -> QPixmap（大图原图）
-        self.thumb_cache = {}    # index -> QPixmap（缩略图原图）
+        # 缓存键用稳定的壁纸 id（enddate / local_xxx），不用列表序号 i：
+        # 新壁纸插到最前会让所有 i 平移，用 i 作键每次刷新都得全清缓存。
+        self.pix_cache = {}      # enddate -> QPixmap（大图原图）
+        self.thumb_cache = {}    # enddate -> QPixmap（缩略图小图，只存缩放后尺寸）
         self.last_applied = -1
         self.applying = False
         self.dark = False
@@ -497,18 +724,29 @@ class Gallery(QWidget):
         self.win_id = 0
         self._data_ready = False
         self._loading = False
-        self._dirty = False
         self._data_ts = 0.0
         self._focus_grace_until = 0.0
         self.c = LIGHT
         self.thumb_cards = []
         self.thumb_w = 92
+        self.thumb_h = 52          # 当前行高，滚动时按它换算可见行
+        self.thumb_load_w = 184    # 后台按 2 倍宽度加载缩略图
         self._listen_tries = 0
         self._fov_loaded = False
+        self._ever_shown = False       # 首次显示走更长焦点宽限，避免刚打开就被误关
+        self._blur_since = 0.0         # 首次判定失焦的时刻，需持续一段时间才 hide
         self._workarea_bottom = None   # (bottom, 采样时刻)，避免每次弹出都 fork xprop/wmctrl
         self._taskbar_set = False      # skip_taskbar 属性只需设置一次
         self.focus_timer = QTimer(self)
         self.focus_timer.timeout.connect(self._check_focus)
+        # 缩略图后台加载：弹窗只建占位卡片，下载/解码在线程池里做，
+        # 主线程只做图片显示，导入几百张也不卡界面。
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(4)
+        self._thumb_signals = ThumbLoadSignals()
+        self._thumb_signals.loaded.connect(self._on_thumb_loaded)
+        self._thumb_gen = 0           # 视图代数：切视图后旧任务结果作废
+        self._thumb_inflight = set()  # 在途 key，防止重复提交同一张
         self.server = QTcpServer(self)
         self._build_ui()
         self._load_data()
@@ -522,25 +760,28 @@ class Gallery(QWidget):
         # 用户指定标题：与旧版同名窗口区分，避免窗口管理器追加 <2>。
         self.setWindowTitle("LitheScape 壁纸画廊")
         # 自绘标题栏：deepin 原生按钮尺寸无法由 Qt 控制，改用无框窗口自定义
-        # 30px 按钮 + 40px 标题栏，比例更和谐；仍保持不进任务栏、固定尺寸、无最大化。
+        # 26px 按钮 + 32px 标题栏，比例更和谐；仍保持不进任务栏、固定尺寸、无最大化。
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setFixedSize(WIN_W, WIN_H)
         self._set_window_icon()
         self._drag_pos = None
         self.titlebar = QWidget(self)
         self.titlebar.setObjectName("titlebar")
-        self.titlebar.setFixedHeight(40)
+        self.titlebar.setFixedHeight(32)
         self.titlebar.installEventFilter(self)
         self.title_lbl = QLabel("LitheScape 壁纸画廊", self.titlebar)
         self.title_lbl.setObjectName("wintitle")
         self.title_lbl.setAlignment(Qt.AlignCenter)
         self.title_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.title_lbl.setGeometry(0, 0, WIN_W, 40)
+        self.title_lbl.setGeometry(0, 0, WIN_W, 32)
         self.win_min = WinButton("min", self.titlebar)
         self.win_close = WinButton("close", self.titlebar)
-        self.win_min.setGeometry(WIN_W - 76, 5, 30, 30)
-        self.win_close.setGeometry(WIN_W - 40, 5, 30, 30)
-        self.win_min.clicked.connect(self.showMinimized)
+        # 标题栏 32px、按钮 26px，y=(32-26)/2=3 与标题文字垂直居中对齐。
+        self.win_min.setGeometry(WIN_W - 70, 3, 26, 26)
+        self.win_close.setGeometry(WIN_W - 38, 3, 26, 26)
+        # 最小化与关闭统一：deepin 对无框 Tool 窗口的系统最小化动画会往左上角缩，
+        # 方向不符预期；这里直接隐藏，与关闭一致（再点托盘可唤回）。
+        self.win_min.clicked.connect(self.hide)
         self.win_close.clicked.connect(self.hide)
         # 旧浏览器版 CSS 用 px，Qt 默认点大小会偏大；统一按像素字号。
         font = QFont("Noto Sans CJK SC")
@@ -565,7 +806,8 @@ class Gallery(QWidget):
         self.next.setObjectName("nav")
         self.prev.clicked.connect(lambda: self.go(-1))
         self.next.clicked.connect(lambda: self.go(1))
-        self.photo_fav = HeartButton(24, self.stage)
+        self.photo_fav_size = 18  # 与左下角日期文字（11px）视觉匹配
+        self.photo_fav = HeartButton(self.photo_fav_size, self.stage)
         self.photo_fav.clicked.connect(lambda: self.toggle_fav(self.current_item()))
         # 日期放在预览图左下角，与右下角收藏图标同高（两者中心对齐）。
         self.photo_date = QLabel(self.stage)
@@ -579,7 +821,7 @@ class Gallery(QWidget):
         self.photo_date.hide()
 
         # bar：标签 / 信息 / 缩略图
-        self.tab_all = QPushButton("全部壁纸")
+        self.tab_all = QPushButton("每日壁纸")
         self.tab_fav = QPushButton("我的收藏")
         self.tab_all.setObjectName("tab")
         self.tab_fav.setObjectName("tab")
@@ -604,11 +846,6 @@ class Gallery(QWidget):
         self.date.setFixedHeight(30)
         # 日期已移到预览图左下角；信息行只在空收藏时用它显示引导文字。
         self.date.hide()
-        self.favbtn = QPushButton("收藏")
-        self.favbtn.setObjectName("btn")
-        self.favbtn.setFixedHeight(30)
-        self.favbtn.setCheckable(True)
-        self.favbtn.clicked.connect(lambda: self.toggle_fav(self.current_item()))
         self.story = QPushButton("图片故事")
         self.story.setObjectName("btn")
         self.story.setFixedHeight(30)
@@ -629,6 +866,8 @@ class Gallery(QWidget):
         for text, interval, unit in FOV_PRESETS:
             self.fovpreset.addItem(text, (interval, unit))
         self.fovpreset.setFixedSize(70, 28)
+        self.fovpreset.hide()  # 默认未勾选，时间框隐藏
+        self._apply_fov_visibility(False)
         self.fov_check.toggled.connect(self._save_fov)
         self.fovpreset.currentIndexChanged.connect(self._save_fov)
         hl.addWidget(self.fov_check)
@@ -640,19 +879,19 @@ class Gallery(QWidget):
         info.addWidget(self.title, 1)
         info.addWidget(self.date)
         info.addWidget(self.fov_wrap)
-        info.addWidget(self.favbtn)
         info.addWidget(self.story)
 
         self.thumb_area = ThumbScrollArea()
         self.thumb_area.setObjectName("thumbs")
         self.thumb_area.setWidgetResizable(True)
         self.thumb_host = QWidget()
-        self.thumb_layout = QHBoxLayout(self.thumb_host)
+        # 缩略图改为两排网格：每排固定 4 张，纵向滚动（滚轮/拖动/触摸均已改纵向）。
+        self.thumb_layout = QGridLayout(self.thumb_host)
         self.thumb_layout.setContentsMargins(0, 0, 0, 0)
         self.thumb_layout.setSpacing(THUMB_GAP)
-        self.thumb_layout.setAlignment(Qt.AlignLeft)
         self.thumb_area.setWidget(self.thumb_host)
-        self.thumb_area.setFixedHeight(76)
+        # 滚动到新行时再提交那一行的加载任务，避免收藏多时一次性压满磁盘。
+        self.thumb_area.verticalScrollBar().valueChanged.connect(self._ensure_thumb_tasks)
 
         self.bar = QWidget()
         self.bar.setObjectName("bar")
@@ -744,9 +983,12 @@ class Gallery(QWidget):
             QPushButton#btn:checked {{ background:{accent}; border-color:{accent}; color:#ffffff; }}
             QComboBox#fovpreset {{
                 background:{btn}; color:{text}; border:1px solid {border};
-                border-radius:6px; padding:3px 6px; font-size:12px;
-                min-height:22px;
+                border-radius:6px; padding:2px 6px; font-size:12px;
+                /* 不设 min-height：28px 固定高度里 padding+border+文字已占满，
+                   再加 min-height 会把下边框挤出可视区（显示不全）。 */
             }}
+            /* 勾选自动更换后显示的时间框：边框与主色一致，呼应左侧勾选框 */
+            QComboBox#fovpreset[on="true"] {{ border:1px solid {accent}; }}
             QComboBox#fovpreset:disabled {{ color:{muted}; background:{surface}; }}
             QComboBox#fovpreset::drop-down {{ width:14px; border:0; }}
             QComboBox#fovpreset QAbstractItemView {{
@@ -784,7 +1026,6 @@ class Gallery(QWidget):
             card.apply(it.get("pm"), it.get("active"), it.get("fav"), c)
         self.tab_all.setChecked(self.view == "all")
         self.tab_fav.setChecked(self.view == "fav")
-        self._update_fav_button()
 
     # ---------- 数据 ----------
     def _load_data(self):
@@ -808,8 +1049,13 @@ class Gallery(QWidget):
             return
         # 各视图按壁纸 id 恢复自己的选中项，不再粗暴重置到列表末尾。
         self._restore_cur()
-        self.pix_cache.clear()
-        self.thumb_cache.clear()
+        # 缓存按稳定 id 键控：只淘汰已不在归档里的壁纸，不再全清。
+        # 旧实现每次刷新（数据超 60s 就会刷新）都全清，用户离开一会儿再点
+        # 托盘就得把上百张图重新下载解码一遍，是首屏卡顿的主因。
+        live = {x.get("d", "") for x in self.items}
+        for cache in (self.pix_cache, self.thumb_cache):
+            for k in [k for k in cache if k not in live]:
+                del cache[k]
         self._loading = False
         self._data_ready = True
         self._data_ts = time.monotonic()
@@ -823,7 +1069,8 @@ class Gallery(QWidget):
     def visible(self):
         if self.view == "fav":
             return [x for x in self.items if x.get("f")]
-        return self.items
+        # 「每日壁纸」只显示必应壁纸；用户导入的本地壁纸仅出现在「我的收藏」。
+        return [x for x in self.items if not x.get("d", "").startswith("local_")]
 
     def current_item(self):
         v = self.visible()
@@ -854,6 +1101,22 @@ class Gallery(QWidget):
         self.cur_id[self.view] = v[self.cur].get("i")
 
     # ---------- 渲染 ----------
+    @staticmethod
+    def _days_ago_prefix(enddate):
+        """按壁纸真实日期算「今天/N 天前」前缀；日期无效时回退为空天数。"""
+        try:
+            if len(enddate) < 8:
+                return ""
+            y, m, d = int(enddate[:4]), int(enddate[4:6]), int(enddate[6:8])
+            days = (date.today() - date(y, m, d)).days
+        except (ValueError, TypeError):
+            return ""
+        if days <= 0:
+            return "今天 · "
+        if days == 1:
+            return "1 天前 · "
+        return "%d 天前 · " % days
+
     def _render(self):
         v = self.visible()
         self.fov_wrap.setVisible(self.view == "fav")
@@ -861,14 +1124,13 @@ class Gallery(QWidget):
         self.tab_fav.setChecked(self.view == "fav")
         if not v:
             self.title.setText("还没有收藏壁纸")
-            self.date.setText("在「全部壁纸」中点「收藏」按钮")
+            self.date.setText("在「每日壁纸」中点「收藏」按钮")
             self.date.show()
             self.photo.clear()
             self.photo_fav.hide()
             self.photo_date.hide()
             self.prev.setEnabled(False)
             self.next.setEnabled(False)
-            self.favbtn.setEnabled(False)
             self.story.setEnabled(False)
             self._clear_thumbs()
             return
@@ -877,30 +1139,30 @@ class Gallery(QWidget):
         # 收藏增删等导致列表变化时，同步记住当前项，保证视图记忆不漂移。
         self._remember_cur()
         it = v[self.cur]
-        prefix = "收藏 · " if self.view == "fav" else ("今天 · " if it.get("i") == 0 else "%d 天前 · " % it.get("i", 0))
-        self.title.setText(prefix + it.get("t", ""))
         d = it.get("d", "")
+        is_local = d.startswith("local_")
+        if is_local:
+            prefix = "本地 · "
+        elif self.view == "fav":
+            prefix = "收藏 · "
+        else:
+            # 天数按壁纸真实日期（enddate）与今天之差算，不能用列表序号：
+            # 序号 1 的壁纸可能就是今天发布的，用序号会错显成「1 天前」。
+            prefix = self._days_ago_prefix(d)
+        self.title.setText(prefix + it.get("t", ""))
         self.date.hide()
-        self.photo_date.setText("%s-%s-%s" % (d[:4], d[4:6], d[6:8]) if len(d) >= 8 else "")
+        self.photo_date.setText("本地壁纸" if is_local else
+                                ("%s-%s-%s" % (d[:4], d[4:6], d[6:8]) if len(d) >= 8 else ""))
         self.photo_date.adjustSize()
         self.photo_fav.set_on(bool(it.get("f")))
         self.photo_fav.show()
         # 旧版浏览器行为：到头后该方向按钮整体灰透，且点击无效。
         self.prev.setEnabled(self.cur > 0)
         self.next.setEnabled(self.cur < len(v) - 1)
-        self.favbtn.setEnabled(True)
         self.story.setEnabled(bool(it.get("s")))
-        self._update_fav_button()
         self._render_thumbs()
         self._load_main()
         QTimer.singleShot(0, self.apply_current)
-        self._dirty = False
-
-    def _update_fav_button(self):
-        it = self.current_item()
-        fav = bool(it and it.get("f"))
-        self.favbtn.setChecked(fav)
-        self.favbtn.setText("已收藏" if fav else "收藏")
 
     def _clear_thumbs(self):
         while self.thumb_layout.count():
@@ -914,25 +1176,91 @@ class Gallery(QWidget):
     def _render_thumbs(self):
         self._clear_thumbs()
         v = self.visible()
-        # 按可用宽度自适应：旧版口径（理想 100px、间距 10px），620 宽默认 6 张
+        # 每行固定 4 张，宽度按 4 列平分可用宽度；缩略图固定三行，纵向滚动。
         avail = self.thumb_area.viewport().width()
-        show = max(1, int(round((avail + THUMB_GAP) / (THUMB_IDEAL + THUMB_GAP))))
-        tw = max(52, min(140, int((avail - (show - 1) * THUMB_GAP) / show)))
+        tw = max(48, int((avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
         th = int(tw * 9 / 16)
         self.thumb_w = tw
-        self.thumb_area.setFixedHeight(th + 22)
+        self.thumb_h = th
+        self.thumb_load_w = max(96, tw * 2)   # 后台按 2 倍分辨率加载，视觉无损
+        # 视口高度按三行内容固定（与行数无关，始终留出 3 行）；内容超出时纵向滚动。
+        self.thumb_area.setFixedHeight(th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6)
+        cards = []
+        # 弹窗只建占位卡片（pm=None 画底色）。每次重绘递增 gen，
+        # 切视图后旧任务的结果一律丢弃，避免回填到错卡片。
+        self._thumb_gen += 1
+        gen = self._thumb_gen
         for k, it in enumerate(v):
-            pm = self._thumb_pix(it.get("i", 0))
+            key = it.get("d", "")
+            pm = self.thumb_cache.get(key)
             fav = bool(it.get("f"))
             card = ThumbCard(pm, k == self.cur, fav, self.c,
                              lambda kk=k: self._on_thumb_click(kk),
                              lambda ii=it.get("i"): self.toggle_fav_by_index(ii))
             card.setFixedSize(tw, th)
-            card.setProperty("it", {"pm": pm, "active": k == self.cur, "fav": fav})
+            # it 里带上 key / idx / gen，供后台结果回填时定位与校验。
+            card.setProperty("it", {"pm": pm, "active": k == self.cur, "fav": fav,
+                                     "key": key, "idx": it.get("i", 0), "gen": gen})
             card.installEventFilter(self.thumb_area)
-            self.thumb_layout.addWidget(card)
-            self.thumb_cards.append(card)
+            cards.append(card)
+        # 「我的收藏」末尾追加导入卡（+ 号图片框），点击导入本地壁纸。
+        if self.view == "fav":
+            add = AddThumbCard(self.c, self._import_local)
+            add.setFixedSize(tw, th)
+            add.installEventFilter(self.thumb_area)
+            cards.append(add)
+        for k, card in enumerate(cards):
+            self.thumb_layout.addWidget(card, k // THUMB_COLS, k % THUMB_COLS)
+        self.thumb_cards = [c for c in cards if isinstance(c, ThumbCard)]
+        # 只提交视口附近的加载任务，收藏上百张也不会一次性读几百 MB 原图。
+        self._ensure_thumb_tasks()
         QTimer.singleShot(0, self._scroll_cur_thumb)
+
+    def _ensure_thumb_tasks(self, *_):
+        """仅给当前视口前后各一行的缩略图提交后台加载任务。
+
+        滚动条变化（含 _scroll_cur_thumb 的定位）都会调用这里。
+        任务仍走线程池；主线程只负责收 QImage 后回填，不会阻塞。
+        """
+        v = self.visible()
+        if not v or not self.thumb_cards:
+            return
+        row_h = max(1, self.thumb_h + THUMB_GAP)
+        bar = self.thumb_area.verticalScrollBar()
+        first_row = max(0, bar.value() // row_h - THUMB_BUFFER_ROWS)
+        last_row = ((bar.value() + self.thumb_area.viewport().height()) // row_h
+                    + THUMB_BUFFER_ROWS)
+        start = first_row * THUMB_COLS
+        end = min(len(v), (last_row + 1) * THUMB_COLS)
+        gen = self._thumb_gen
+        for k in range(start, end):
+            if k >= len(self.thumb_cards):
+                break
+            it = self.thumb_cards[k].property("it") or {}
+            key = it.get("key", "")
+            pm = it.get("pm") or self.thumb_cache.get(key)
+            if pm is None and key and key not in self._thumb_inflight:
+                self._thumb_inflight.add(key)
+                task = ThumbLoadTask(it.get("idx", 0), key, gen,
+                                     self.thumb_load_w, self._thumb_signals)
+                self._thumb_pool.start(task)
+
+    def _on_thumb_loaded(self, key, gen, qimage):
+        """后台加载完成（主线程执行）：转 QPixmap、入缓存、填充对应卡片。"""
+        self._thumb_inflight.discard(key)
+        if gen != self._thumb_gen:
+            return   # 视图已切换，丢弃旧结果
+        pm = QPixmap.fromImage(qimage)
+        if pm.isNull():
+            return
+        self.thumb_cache[key] = pm
+        for card in self.thumb_cards:
+            it = card.property("it") or {}
+            if it.get("key") == key:
+                it["pm"] = pm
+                card.setProperty("it", it)
+                card.apply(pm, it.get("active", False), it.get("fav", False), self.c)
+                break
 
     def _scroll_cur_thumb(self):
         if 0 <= self.cur < len(self.thumb_cards):
@@ -944,41 +1272,76 @@ class Gallery(QWidget):
             self._remember_cur()
             self._render()
 
-    def _img_pix(self, idx, cache):
-        if idx in cache:
-            return cache[idx]
+    def _import_local(self):
+        """从「我的收藏」末尾的 + 框调用 deepin 系统原生文件管理器一次多选导入。"""
+        def do_import(paths):
+            try:
+                from urllib.parse import quote
+                qs = "&".join("path=" + quote(p, safe="") for p in paths)
+                with urllib.request.urlopen(BASE + "/import?" + qs, timeout=60) as r:
+                    res = json.loads(r.read().decode("utf-8"))
+            except Exception as e:
+                self.toast("导入失败：%s" % e)
+                return
+            if not res.get("ok"):
+                self.toast(res.get("msg", "导入失败"))
+                return
+            indexes = res.get("indexes", [])
+            self._load_data()
+            if indexes:
+                def focus_new():
+                    for k, it in enumerate(self.visible()):
+                        if it.get("i") == indexes[-1]:
+                            self.cur = k
+                            self._remember_cur()
+                            self._render()
+                            break
+                QTimer.singleShot(0, focus_new)
+            self.toast(res.get("msg", "已导入本地壁纸"))
+
+        dlg = NativeFileDialog(self)
+        dlg.filesSelected.connect(do_import)
+        dlg.open()
+        # 保持引用，防止被 GC 回收导致信号失效
+        self._active_native_dialog = dlg
+
+    def _img_pix(self, idx, cache, key):
+        """按稳定 id 缓存原图；idx 是后端 /img 的序号，key 是缓存键（enddate）。"""
+        if key in cache:
+            return cache[key]
         try:
             data = http_get("/img/%d.jpg" % idx, timeout=10)
             pm = QPixmap()
             pm.loadFromData(data)
             if not pm.isNull():
-                cache[idx] = pm
+                cache[key] = pm
                 return pm
         except Exception:
             pass
         return None
 
-    def _thumb_pix(self, idx):
-        return self._img_pix(idx, self.thumb_cache)
-
     def _load_main(self, retry=True):
         it = self.current_item()
         if not it:
             return
-        pm = self._img_pix(it.get("i", 0), self.pix_cache)
+        key = it.get("d", "")
+        pm = self._img_pix(it.get("i", 0), self.pix_cache, key)
         if pm:
-            self._set_photo(pm)
+            self._set_photo(pm, key)
         elif retry:
             # 和浏览器版一致：图片加载失败稍后重试，避免永久空白
             QTimer.singleShot(1200, lambda: self._load_main(False))
 
-    def _set_photo(self, pm):
+    def _set_photo(self, pm, key=None):
         st = self.stage.size()
-        # 左右留 GUTTER，上下留 8；contain 缩放
-        scaled = pm.scaled(max(1, st.width() - 2 * GUTTER), max(1, st.height() - 16),
+        # 四边统一留 GUTTER：左右与上下留白一致，contain 缩放
+        scaled = pm.scaled(max(1, st.width() - 2 * GUTTER), max(1, st.height() - 2 * GUTTER),
                            Qt.KeepAspectRatio, Qt.SmoothTransformation)
         self.photo.setPixmap(rounded_pixmap(scaled, 8))
         self._img_rect = (scaled.width(), scaled.height())
+        # 记录本次渲染的图与尺寸，供 _reapply_photo_size 幂等短路：
+        # 缩放 + 圆角是 CPU 密集操作，窗口固定尺寸时重复做纯属浪费。
+        self._photo_render_key = (key, st.width(), st.height())
         QTimer.singleShot(0, self._place_nav)
 
     def _place_nav(self):
@@ -999,9 +1362,12 @@ class Gallery(QWidget):
         next_x = left + iw - inset - self.next.width()
         self.prev.move(prev_x, cy - half)
         self.next.move(next_x, cy - half)
-        self.photo_fav.move(left + iw - 24 - 8, top + ih - 24 - 8)
-        # 日期与收藏图标同高：两者都是 24px 高，顶部 y 相同即中心对齐。
-        self.photo_date.move(left + 8, top + ih - 24 - 8)
+        fs = self.photo_fav_size
+        date_h = 24
+        # 日期与收藏图标底边都内缩 8px；让两者垂直中心对齐（尺寸不同时补偿高度差）。
+        fav_y = top + ih - 8 - fs - (date_h - fs) // 2
+        self.photo_fav.move(left + iw - fs - 8, fav_y)
+        self.photo_date.move(left + 8, top + ih - date_h - 8)
         self.prev.raise_()
         self.next.raise_()
         self.photo_fav.raise_()
@@ -1022,25 +1388,49 @@ class Gallery(QWidget):
         if not v or not self.thumb_cards:
             return
         avail = self.thumb_area.viewport().width()
-        show = max(1, int(round((avail + THUMB_GAP) / (THUMB_IDEAL + THUMB_GAP))))
-        tw = max(52, min(140, int((avail - (show - 1) * THUMB_GAP) / show)))
+        tw = max(48, int((avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
         th = int(tw * 9 / 16)
         if tw == self.thumb_w:
             return
         self.thumb_w = tw
-        self.thumb_area.setFixedHeight(th + 22)
+        self.thumb_area.setFixedHeight(th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6)
         for k, card in enumerate(self.thumb_cards):
             it = v[k] if k < len(v) else {}
-            pm = self._thumb_pix(it.get("i", 0))
+            # 只重缩放已缓存的图，不触发下载（尺寸变化走轻量路径，避免卡顿）。
+            old = card.property("it") or {}
+            pm = old.get("pm") or self.thumb_cache.get(it.get("d", ""))
+            if pm is not None and not pm.isNull():
+                small = pm.scaled(max(96, tw * 2), int(max(96, tw * 2) * 9 / 16),
+                                  Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                self.thumb_cache[it.get("d", "")] = small
+                pm = small
             card.setFixedSize(tw, th)
-            card.setProperty("it", {"pm": pm, "active": k == self.cur, "fav": bool(it.get("f"))})
+            # 保留 key/idx/gen，避免后台结果回填时定位不到这张卡片。
+            old["pm"], old["active"], old["fav"] = pm, k == self.cur, bool(it.get("f"))
+            card.setProperty("it", old)
             card.apply(pm, k == self.cur, bool(it.get("f")), self.c)
+
+    def _reapply_photo_size(self):
+        """窗口 show 后按最终布局尺寸重设大图。
+
+        首次启动时 _load_main 在 show() 之前就按未布局完成的 stage 尺寸缩放了图片，
+        而窗口是 setFixedSize、show 前后尺寸不变未必触发 resizeEvent，导致刚弹出
+        时大图大小不对。这里在事件循环里补一次重算，保证按真实 stage 尺寸显示。
+        """
+        it = self.current_item()
+        if it:
+            key = it.get("d", "")
+            cached = self.pix_cache.get(key)
+            if cached is None:
+                return
+            st = self.stage.size()
+            if getattr(self, "_photo_render_key", None) == (key, st.width(), st.height()):
+                return  # 图和尺寸都没变，跳过重复缩放
+            self._set_photo(cached, key)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        it = self.current_item()
-        if it and it.get("i") in self.pix_cache:
-            self._set_photo(self.pix_cache[it.get("i")])
+        self._reapply_photo_size()
 
     # ---------- 交互 ----------
     def go(self, step):
@@ -1060,7 +1450,6 @@ class Gallery(QWidget):
         self._remember_cur()
         self.view = v
         self._restore_cur()
-        self._dirty = False
         self._render()
 
     def toggle_fav(self, it):
@@ -1090,10 +1479,17 @@ class Gallery(QWidget):
         if it and it.get("s"):
             QDesktopServices.openUrl(QUrl(it["s"]))
 
+    def _apply_fov_visibility(self, enabled):
+        """勾选自动更换后才显示时间框；边框随勾选态切换以呼应左侧勾选框。"""
+        self.fovpreset.setVisible(enabled)
+        self.fovpreset.setProperty("on", "true" if enabled else "false")
+        self.fovpreset.style().unpolish(self.fovpreset)
+        self.fovpreset.style().polish(self.fovpreset)
+
     def _save_fov(self, *_):
         """勾选框控制开关、下拉只选时间；任一变化都立即落盘，无「保存」按钮。"""
         enabled = self.fov_check.isChecked()
-        self.fovpreset.setEnabled(enabled)
+        self._apply_fov_visibility(enabled)
         data = self.fovpreset.currentData()
         interval, unit = data if data else (30, "min")
         try:
@@ -1124,7 +1520,7 @@ class Gallery(QWidget):
             pass
         self.fovpreset.setCurrentIndex(idx)
         self.fov_check.setChecked(bool(cfg.get("enabled")))
-        self.fovpreset.setEnabled(bool(cfg.get("enabled")))
+        self._apply_fov_visibility(bool(cfg.get("enabled")))
         self.fov_check.toggled.connect(self._save_fov)
         self.fovpreset.currentIndexChanged.connect(self._save_fov)
 
@@ -1236,7 +1632,7 @@ class Gallery(QWidget):
         stale = not self._data_ready or (time.monotonic() - self._data_ts > 60)
         if stale:
             self._load_data()
-        elif view_changed or self._dirty:
+        elif view_changed:
             self._render()
         else:
             # 内容没变：只把当前缩略图滚进视野，不再重建控件/重载图片。
@@ -1253,6 +1649,8 @@ class Gallery(QWidget):
         self.raise_()
         self.activateWindow()
         QTimer.singleShot(0, self._place_window)
+        # show 后 stage 才完成最终布局；补一次按真实尺寸重设大图，避免刚启动时大小不对。
+        QTimer.singleShot(0, self._reapply_photo_size)
         # 工具窗口不进任务栏：窗口 ID 不变，skip_taskbar 属性只设一次，
         # 避免每次弹出都 fork wmctrl 拖慢速度。
         if not self._taskbar_set:
@@ -1265,8 +1663,12 @@ class Gallery(QWidget):
                 pass
         # 失焦监控：Qt focusOut 立即触发 + 低频兜底轮询，关闭更快且不卡界面。
         self.win_id = int(self.winId())
-        # 宽限期只覆盖 activateWindow 的焦点切换过程，缩短到 90ms 让点外部关闭更跟手。
-        self._focus_grace_until = time.monotonic() + 0.09
+        # 首次显示时 WM 尚未稳定激活窗口（Qt.Tool 不抢焦点，deepin 下尤其慢），
+        # 给 600ms 宽限；之后唤回很快，用 120ms 保持点外部关闭跟手。
+        grace = 0.6 if not self._ever_shown else 0.12
+        self._ever_shown = True
+        self._focus_grace_until = time.monotonic() + grace
+        self._blur_since = 0.0
         if not self.focus_timer.isActive():
             self.focus_timer.start(50)
 
@@ -1290,6 +1692,15 @@ class Gallery(QWidget):
         QTimer.singleShot(0, self.apply_current)
 
     def _is_active(self):
+        # 鼠标停在画廊窗口内 = 用户正在操作：绝不判定为失焦。
+        # activateWindow() 对 Qt.Tool 窗口不总生效，仅靠 activeWindow 会在
+        # deepin 首次弹出时误判失焦，导致刚打开就被 hide。
+        try:
+            pos = self.mapFromGlobal(QCursor.pos())
+            if self.rect().adjusted(-6, -6, 6, 6).contains(pos):
+                return True
+        except Exception:
+            pass
         aw = QApplication.activeWindow()
         if aw is not None:
             return aw is self or self.isAncestorOf(aw)
@@ -1309,13 +1720,24 @@ class Gallery(QWidget):
     def _check_focus(self):
         if not self.isVisible():
             self.focus_timer.stop()
+            self._blur_since = 0.0
             return
-        if time.monotonic() < self._focus_grace_until:
+        now = time.monotonic()
+        if now < self._focus_grace_until:
             return
         if self._is_active():
+            self._blur_since = 0.0
+            return
+        # 失焦需持续 150ms 才 hide：单次采样可能撞上 WM 激活的瞬时状态，
+        # 旧实现 focusOut 立刻 + 20ms 两次就能凑够，刚打开就被误关。
+        if self._blur_since == 0.0:
+            self._blur_since = now
+            return
+        if now - self._blur_since < 0.15:
             return
         self.hide()
         self.focus_timer.stop()
+        self._blur_since = 0.0
 
     def eventFilter(self, obj, e):
         if obj is self.titlebar:
