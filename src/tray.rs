@@ -275,17 +275,16 @@ impl DbMenu {
 /// 与 DBus 回调解耦：所有耗时操作（网络、命令、文件 IO）都在这里或子线程执行，
 /// 即使卡住也不会阻塞 SNI 连接，不会拖累整个托盘。
 pub fn dispatch_click(shared: &Shared, id: i32) {
-    let state: State = load_state();
-    let idx = state.current_index;
-    let cfg = shared.cfg.lock().map(|c| c.clone()).unwrap_or_default();
-    let sh = shared.clone(); // owned 副本，供各子线程使用
-
+    // 按需读 state/config：ID_UPDATE、ID_QUIT 根本用不到，旧实现每次点击
+    // 都白白反序列化 state.json 一遍。
     match id {
         ID_NOW => {
             if !shared.begin_busy() {
                 bing::notify("请稍候", "正在更换壁纸，完成后再试");
                 return;
             }
+            let cfg = shared.cfg.lock().map(|c| c.clone()).unwrap_or_default();
+            let sh = shared.clone(); // owned 副本，供子线程使用
             std::thread::spawn(move || {
                 let _guard = sh.busy_guard();
                 match bing::apply(0, true, &cfg) {
@@ -298,6 +297,7 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             // 「壁纸收藏」菜单固定进收藏；左键点托盘则跟随当前壁纸的设置来源——
             // 收藏里设的就进收藏，全部壁纸里设的就进全部。
             let favorites = id == ID_FAVORITES || crate::config::current_wallpaper_view_is_fav();
+            let state: State = load_state();
             let label = if id == ID_FAVORITES { "壁纸收藏" } else { "壁纸画廊" };
             let port = shared.gallery_port.lock().map(|p| *p).unwrap_or(0);
             if port == 0 {
@@ -312,17 +312,20 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             if items.is_empty() {
                 bing::notify(label, "壁纸列表加载中，请稍后再点一次");
             }
-            // 后台预热大图：收藏页要显示所有壁纸（含已收藏），因此同样预热全部，
-            // 打开后页面按标签即时切换，无需等待网络。
-            std::thread::spawn(move || {
-                for item in &items {
-                    let _ = crate::gallery::ensure_large(item);
-                }
-            });
+            // 只预热「当前要显示的那一张」大图：弹窗后画廊立刻要显示它。
+            // 不再全量预热所有壁纸——导入大量图片后，逐个下载几百张会和画廊
+            // 抢 IO 拖慢弹出；其余缩略图/大图由画廊进程按需、渐进加载。
+            let cur_idx = state.current_index as usize;
+            if let Some(item) = items.get(cur_idx).cloned() {
+                std::thread::spawn(move || {
+                    let _ = crate::gallery::ensure_large(&item);
+                });
+            }
             crate::gallery::open(port, favorites, state.current_index);
         }
         ID_STORY => {
-            if let Some(meta) = state.meta.get(&idx.to_string()) {
+            let state: State = load_state();
+            if let Some(meta) = state.meta.get(&state.current_index.to_string()) {
                 bing::open_url(&meta.copyrightlink);
             }
         }
@@ -413,7 +416,7 @@ fn check_update(update_tx: Option<UnboundedSender<PathBuf>>) {
     let id = bing::notify_progress("软件更新", "正在检查更新…", 0, 0).unwrap_or(0);
 
     // 2) 下载阶段静默，不逐百分比推送通知
-    let (msg, deb) = crate::updater::prepare_update(VERSION, None);
+    let (msg, deb) = crate::updater::prepare_update(VERSION);
 
     // 3) 只发一条结果通知（标准桌面替换头那条；deepin 上呈现为头尾两条）
     let final_msg = if deb.is_some() {
@@ -623,8 +626,9 @@ pub fn spawn_periodic(shared: Shared) {
             }
             let state: State = load_state();
             // 用户正在用收藏壁纸时不跟随每日更新；只有停留在"今天"
-            // 且不是收藏壁纸时，才自动跟随新的一天
-            if state.current_index != 0 || is_favorite_mode() {
+            // 且不是收藏壁纸时，才自动跟随新的一天。
+            // 复用刚读到的 state，避免 is_favorite_mode() 内部再读一遍 state.json。
+            if state.current_index != 0 || crate::config::is_favorite_mode_from(&state) {
                 continue;
             }
             if !shared.begin_busy() {
