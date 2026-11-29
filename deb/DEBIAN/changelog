@@ -1,3 +1,83 @@
+lithescape (0.2.37) unstable; urgency=medium
+
+  * 修复收藏图片多时切到「我的收藏」长时间卡住：缩略图改为按可见区域懒加载，
+    不再一次性给上百张图片读原图/解码；滚动到哪里才加载哪几行。
+  * 缩略图落盘缓存，二次打开收藏夹无需重读大原图，弹出和填充更快。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 03:06:00 +0800
+
+lithescape (0.2.36) unstable; urgency=medium
+
+  * 缩略图改后台线程池加载，收藏页图片多时滚动/点击不再卡顿。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 02:52:00 +0800
+
+lithescape (0.2.35) unstable; urgency=medium
+
+  * 修复 0.2.34 画廊弹不出：QProcess/QObject 误放 QtWidgets 导入导致进程启动崩溃。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 02:41:00 +0800
+
+lithescape (0.2.34) unstable; urgency=medium
+
+  * + 号框改调 deepin 系统原生文件管理器窗口（绕开失效的 Qt 原生通道）。
+  * 导入大量图片后画廊弹出不再卡顿：缩略图先占位、后台渐进填充。
+  * 托盘预热收敛为当前一张，不再全量预热与画廊抢 IO。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 02:35:00 +0800
+
+lithescape (0.2.33) unstable; urgency=medium
+
+  * 收藏页 + 号框改用系统文件管理器，支持一次多选导入本地壁纸。
+  * 批量导入只写一次历史与收藏文件，避免逐张重写 JSON 造成卡顿。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 02:16:00 +0800
+
+lithescape (0.2.32) unstable; urgency=medium
+
+  * 修复启动后首次点托盘没反应、刚打开画廊又被误关，并缩短唤起等待。
+  * 优化画廊图片缓存：按稳定壁纸 id 缓存，缩略图只存缩放小图（原 365 张全尺寸图近 3GB）。
+  * 复用 HTTP 连接池、按需读状态、合并重复写盘，清理更新进度残留死代码。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 01:52:00 +0800
+
+lithescape (0.2.31) unstable; urgency=medium
+
+  * 修复收藏自动更换时间框蓝色下边框显示不全：不再让 min-height 撑破固定高度。
+  * 修复标题栏最小化/关闭按钮偏下：按钮尺寸统一为 26px 并与标题文字垂直居中。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 01:00:00 +0800
+
+lithescape (0.2.30) unstable; urgency=medium
+
+  * 修复刚启动时画廊大图尺寸不正确：窗口 resize 与延迟回调均重算图片尺寸。
+  * 大图右下角收藏心形图标缩小至 18px，与日期文字视觉匹配。
+  * 缩略图收藏心形图标位置微调至右下角。
+  * 自动更换时间框仅在勾选后显示，未勾选时隐藏。
+  * 画廊标题栏高度降至 32px。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 00:47:00 +0800
+
+lithescape (0.2.29) unstable; urgency=medium
+
+  * 画廊宽度 400、缩略图三行固定高度；窗口高度按内容收紧，大图四边留白一致。
+  * 最小化改为与关闭一致直接隐藏（系统动画方向不符），清理自定义缩放动画。
+  * +号导入框色调调浅，与画廊配色更协调。
+  * 去掉「收藏/已收藏」文字按钮，收藏由心形图标承担。
+  * 修复当天壁纸被错显为「1 天前」：天数改按壁纸真实日期计算。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 00:29:00 +0800
+
+lithescape (0.2.28) unstable; urgency=medium
+
+  * 修复开机登录后壁纸闪变：设壁纸时同步轮播计时基准，启动时按当前壁纸对齐起点。
+  * 画廊宽度调整为原来的 2/3，缩略图改为两排、每排 4 个，滚轮/拖动/触摸改纵向。
+  * 收藏页末尾新增 + 号导入框，可导入本地壁纸（直接引用原图，不复制进图库）。
+  * 「全部壁纸」改名「每日壁纸」（仅必应壁纸）；本地壁纸禁用图片故事。
+  * 最小化动画改为朝托盘方向缩放；已是最新版时按短剧猫模板提示版本号。
+
+ -- LitheScape <maintainer@lithescape.local>  Mon, 30 Nov 2026 00:05:00 +0800
+
 lithescape (0.2.27) unstable; urgency=medium
 
   * 修复勾选「自动更换」后立即换壁纸的问题：勾选只记录配置与计时起点，

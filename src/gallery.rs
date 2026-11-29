@@ -39,6 +39,13 @@ fn unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// 文件戳：修改时间（纳秒）+ 大小，足以识别 atomic_write 后的内容变化。
 fn file_stamp(path: &Path) -> Stamp {
     match std::fs::metadata(path) {
@@ -159,16 +166,35 @@ fn qt_ctrl_alive() -> bool {
         .unwrap_or(false)
 }
 
-/// 防止预热线程与 open() 同时拉起两个 Python 进程。
+/// 拉起标志：只标记「正在 spawn 这一次」，进程起来后必须立即释放。
+/// 旧实现成功后永久占用，导致预热进程尚未监听控制端口时，首次点击因拿不到
+/// 这个标志而直接放弃（表现为第一次点托盘没反应）。
 static QT_SPAWNING: AtomicBool = AtomicBool::new(false);
+/// 最近一次成功拉起的时刻（毫秒）：3 秒内视为「进程正在 import PyQt5，尚未监听端口」，
+/// 期间点击只等待不再重复 spawn，避免两个 Python 进程抢同一控制端口。
+static QT_LAST_SPAWN_MS: AtomicI64 = AtomicI64::new(0);
+const QT_SPAWN_COOLDOWN_MS: i64 = 3000;
 
 /// 启动 PyQt5 画廊常驻进程。脚本里带 --noproxy 无关；用 python3 执行。
+/// 返回 true 表示「已有进程在监听 / 正在启动中 / 本次成功拉起」；
+/// 返回 false 仅表示确实拉起失败（缺 python3/pyqt5），调用方才应报错退出。
 fn spawn_qt_gallery(port: u16) -> bool {
+    // 已有常驻进程：无需重复拉起。
+    if qt_ctrl_alive() {
+        return true;
+    }
+    // 冷却期内：预热线程刚拉起、进程仍在加载，等待即可，别再起第二个。
+    let now = unix_millis();
+    let last = QT_LAST_SPAWN_MS.load(Ordering::Relaxed);
+    if last > 0 && now.saturating_sub(last) < QT_SPAWN_COOLDOWN_MS {
+        return true;
+    }
     if QT_SPAWNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
-        return false;
+        // 另一个线程正在拉起：返回 true 让调用方进入轮询等待，而不是放弃。
+        return true;
     }
     let result = (|| {
         let script = match ensure_qt_script() {
@@ -186,17 +212,19 @@ fn spawn_qt_gallery(port: u16) -> bool {
             .spawn()
             .is_ok()
     })();
-    // 起进程成功就一直保持占用（常驻进程在跑）；失败则释放，允许 open() 重试
-    if !result {
-        QT_SPAWNING.store(false, Ordering::Release);
+    if result {
+        QT_LAST_SPAWN_MS.store(unix_millis(), Ordering::Release);
     }
+    // 无论成败都释放：进程存活与否由控制端口探测判断，不靠这个标志长期占用。
+    QT_SPAWNING.store(false, Ordering::Release);
     result
 }
 
 /// 向常驻的 PyQt5 画廊发一行控制命令（show\tall / show\tfav / quit）
 fn send_qt_cmd(cmd: &str) -> bool {
+    let addr = format!("127.0.0.1:{QT_CTRL_PORT}");
     let mut stream = match TcpStream::connect_timeout(
-        &"127.0.0.1:28765".parse().unwrap(),
+        &addr.parse().unwrap(),
         Duration::from_millis(200),
     ) {
         Ok(s) => s,
@@ -216,22 +244,24 @@ pub fn open(port: u16, favorites: bool, cur_wall_id: i32) {
     let cmd = format!("show\t{view}\t{cur_wall_id}\n");
     // 直接发命令即完成存活探测：原实现先 connect 探测再 connect 发命令，
     // 白白多一次本地 TCP 往返；本地回环连接被拒是瞬时的，不会引入了望延迟。
+    // 常驻进程已就绪时，这一句就是毫秒级唤起，不引入任何额外等待。
     if send_qt_cmd(&cmd) {
         return;
     }
-    // 控制端口没人监听：拉起常驻进程，等它起来后再发命令
+    // 控制端口没人监听：拉起常驻进程，等它 import PyQt5 + 加载数据完成后再发命令。
     if !spawn_qt_gallery(port) {
         eprintln!("[warn] 启动 PyQt5 画廊失败（需要 python3 + python3-pyqt5）");
         return;
     }
-    // 25ms 轮询，首击等待从 100ms 粒度降到 25ms。
-    for _ in 0..60 {
+    // 25ms 轮询，最长等 5s：冷启动首次 import PyQt5 可能要 1~3s，
+    // 旧实现只等 1.5s，用户首次点击常因进程未就绪而「点了没反应」。
+    for _ in 0..200 {
         std::thread::sleep(Duration::from_millis(25));
         if send_qt_cmd(&cmd) {
             return;
         }
     }
-    eprintln!("[warn] PyQt5 画廊控制端口未就绪");
+    eprintln!("[warn] PyQt5 画廊控制端口未就绪（等待 5s 超时）");
 }
 
 
@@ -260,7 +290,9 @@ fn current_items(shared: &Shared) -> Vec<PreviewItem> {
 }
 
 fn handle(stream: &mut TcpStream, shared: &Shared) {
-    let mut buf = [0u8; 2048];
+    // 批量导入时查询串会拼接多个经 URL 编码的本地路径（中文路径膨胀明显），
+    // 2KB 容易被截断；放宽到 64KB，覆盖一次选几十张的场景。
+    let mut buf = [0u8; 65536];
     let n = match stream.read(&mut buf) {
         Ok(n) => n,
         Err(_) => return,
@@ -276,7 +308,12 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         let idx: i32 = rest.trim_end_matches(".jpg").parse().unwrap_or(0);
         let previews = current_items(shared);
         if let Some(item) = previews.iter().find(|p| p.index == idx) {
-            let file = gallery_path(&item.meta);
+            // 本地壁纸直接读原文件，不经过软件图库缓存。
+            let file = if item.image_url.starts_with("file://") {
+                PathBuf::from(item.image_url.trim_start_matches("file://"))
+            } else {
+                gallery_path(&item.meta)
+            };
             if let Ok(bytes) = std::fs::read(&file) {
                 respond(stream, 200, "image/jpeg", &bytes);
                 return;
@@ -374,6 +411,19 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "application/json; charset=utf-8",
             json.as_bytes(),
         );
+    } else if path == "/import" {
+        // /import?path=<urlencoded>&path=<urlencoded>... —— 批量导入本地壁纸并加入收藏。
+        // 系统文件对话框一次可多选，这里一次收齐所有路径、只写一次盘；
+        // 返回每个新壁纸的 index（与 path 顺序一致），前端据此刷新并定位。
+        let paths: Vec<String> = query_params(&query, "path");
+        let (ok, msg, indexes) = import_local(&paths);
+        let json = serde_json::json!({ "ok": ok, "msg": msg, "indexes": indexes }).to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
     } else if path == "/data" {
         // PyQt5 画廊的数据接口：返回内嵌页面同款 items 数组 + 主题。
         // 数据按「最旧 → 今天」排列，index 仍是真实序号（/img /set /fav 按它查找）。
@@ -392,6 +442,136 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
     } else {
         respond(stream, 404, "text/plain", b"not found");
     }
+}
+
+/// 简单 URL 解码：把 %XX 与 + 还原，供本地文件路径查询串使用。
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let h = (bytes[i + 1] as char).to_digit(16);
+                let l = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (h, l) {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 导入本地图片为壁纸：复制到壁纸目录 + 画廊缓存，加入历史归档与收藏。
+/// enddate 用 local_<毫秒时间戳> 保证唯一（与必应 YYYYMMDD 不冲突）。
+/// 批量导入本地壁纸，返回 (是否全部成功, 提示, 每个新壁纸的 index 列表)。
+///
+/// 系统文件对话框一次可多选：所有路径收齐后只写一次 history.json、一次收藏文件。
+/// 旧实现每张都走一遍 merge_history + toggle_favorite（各自 load+save 全量 JSON），
+/// 一次选 30 张就是 60 次全量写盘，明显卡顿。
+fn import_local(raw_paths: &[String]) -> (bool, String, Vec<i32>) {
+    if raw_paths.is_empty() {
+        return (false, "未提供图片路径".to_string(), vec![]);
+    }
+    let base_millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut items: Vec<crate::config::HistoryItem> = Vec::new();
+    let mut errs: Vec<String> = Vec::new();
+
+    for (offset, raw_path) in raw_paths.iter().enumerate() {
+        let path = PathBuf::from(url_decode(raw_path));
+        if !path.is_file() {
+            errs.push(format!("{}：文件不存在", path.file_name().unwrap_or_default().to_string_lossy()));
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp") {
+            errs.push(format!("{}：仅支持 jpg/png/bmp/webp", path.file_name().unwrap_or_default().to_string_lossy()));
+            continue;
+        }
+        // 只查 metadata，不把整张图片读进内存；可读性由后续 /img 请求自然验证。
+        match std::fs::metadata(&path) {
+            Ok(m) if m.len() > 1024 => {}
+            Ok(_) => {
+                errs.push(format!("{}：图片文件过小", path.file_name().unwrap_or_default().to_string_lossy()));
+                continue;
+            }
+            Err(e) => {
+                errs.push(format!("{}：{}", path.file_name().unwrap_or_default().to_string_lossy(), e));
+                continue;
+            }
+        }
+        // 用递增毫秒做 id，保证同批多张不撞 enddate。
+        let enddate = format!("local_{}", base_millis + offset as u128);
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("本地壁纸")
+            .to_string();
+        let meta = crate::config::MetaInfo {
+            enddate,
+            title,
+            copyright: String::new(),
+            copyrightlink: String::new(),
+        };
+        // 直接引用原文件，不复制进软件图库（save_dir / 画廊缓存都不写）。
+        // /img 与设壁纸都通过 file:// URL 读取这个原路径。
+        items.push(crate::config::HistoryItem {
+            meta,
+            image_url: format!("file://{}", path.display()),
+        });
+    }
+
+    if items.is_empty() {
+        let detail = if errs.is_empty() { "没有可用图片".to_string() } else { errs.join("；") };
+        return (false, detail, vec![]);
+    }
+
+    let added = items.len();
+    // 一次写历史归档（负责 /data 列表与 /img 索引）。
+    crate::config::merge_history(items.clone());
+    // 一次写收藏文件：读取现有收藏，按 enddate 去重后整批追加。
+    let mut favs = crate::config::load_favorites();
+    for item in &items {
+        if !favs.iter().any(|h| h.meta.enddate == item.meta.enddate) {
+            favs.push(item.clone());
+        }
+    }
+    crate::config::save_favorites(&favs);
+
+    // current_items 走 cached_history()，按文件戳自动失效；merge_history 改写了
+    // history.json，下次 /data 请求会自动重载，无需手动刷新 shared 预览。
+    let history = crate::config::load_history();
+    let indexes: Vec<i32> = items
+        .iter()
+        .map(|it| {
+            history
+                .iter()
+                .position(|h| h.meta.enddate == it.meta.enddate)
+                .map(|i| i as i32)
+                .unwrap_or(-1)
+        })
+        .collect();
+
+    let msg = if errs.is_empty() {
+        format!("已导入 {} 张本地壁纸", added)
+    } else {
+        format!("已导入 {} 张，{} 张失败：{}", added, errs.len(), errs.join("；"))
+    };
+    (true, msg, indexes)
 }
 
 fn set_wallpaper(shared: &Shared, idx: i32, view: &str) -> (bool, String) {
@@ -439,6 +619,17 @@ fn query_param(query: &str, key: &str) -> Option<String> {
             None
         }
     })
+}
+
+/// 取查询串里所有同名参数（批量导入用，值已由前端 URL 编码）
+fn query_params(query: &str, key: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k == key { Some(v.to_string()) } else { None }
+        })
+        .collect()
 }
 
 fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
@@ -586,6 +777,32 @@ mod tests {
     }
 
     #[test]
+    fn query_params_collects_repeated_keys() {
+        // 系统文件管理器多选导入：一次请求带多个 path 参数。
+        let q = "path=%2Fhome%2Fa.jpg&path=%2Fhome%2Fb.png&other=1";
+        let v = query_params(q, "path");
+        assert_eq!(v, vec!["%2Fhome%2Fa.jpg", "%2Fhome%2Fb.png"]);
+        assert!(query_params(q, "missing").is_empty());
+    }
+
+    #[test]
+    fn import_local_is_batch_and_writes_once() {
+        // 多选导入须遍历所有路径，且 history / 收藏各只写一次盘。
+        let src = include_str!("gallery.rs");
+        let start = src.find("fn import_local(").unwrap();
+        let end = src.find("fn set_wallpaper(").unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("for (offset, raw_path) in raw_paths.iter().enumerate()"),
+                "须遍历所有选中路径");
+        assert_eq!(body.matches("crate::config::merge_history(").count(), 1,
+                   "history.json 只写一次");
+        assert_eq!(body.matches("crate::config::save_favorites(").count(), 1,
+                   "收藏文件只写一次");
+        assert!(body.contains("base_millis + offset as u128"),
+                "同批多张须用递增 id 防 enddate 碰撞");
+    }
+
+    #[test]
     fn gallery_data_has_items_and_theme() {
         let s = shared();
         let json = gallery_data_json(&s);
@@ -599,14 +816,97 @@ mod tests {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
         // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
         for marker in [
-            "WIN_W, WIN_H = 620, 560", "THUMB_GAP = 10",
+            "WIN_W, WIN_H = 400, 527", "THUMB_COLS = 4", "THUMB_GAP = 10",
+            "THUMB_ROWS = 3", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
+            "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
             "class FovCheck", "class CheckIcon", "class ThumbScrollArea",
+            "class AddThumbCard", "def _import_local", "class NativeFileDialog",
+            "gdbus", "monitor", "selectedFiles",
+            "self.win_min.clicked.connect(self.hide)",
             "def show_gallery", "def focusOutEvent", "def _check_focus",
+            "self._ever_shown", "self._blur_since", "QCursor.pos()",
             "def _workarea_bottom_sample", "self.toast_timer.start(1000)",
+            "class ThumbLoadTask", "class ThumbLoadSignals", "QThreadPool",
+            "def _on_thumb_loaded", "self._thumb_gen", "self._thumb_inflight",
             "def toggle_fav_by_index", "def _save_fov",
+            "def _days_ago_prefix", "QPushButton(\"每日壁纸\")",
         ] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少脚本标记: {}", marker);
         }
+    }
+
+    #[test]
+    fn qt_core_imports_are_complete() {
+        // 0.2.34 曾因 QProcess/QObject 被误放进 QtWidgets 导入、且 QtCore 漏导入，
+        // 导致画廊进程启动即 ImportError 崩溃、托盘点击弹不出窗口。
+        // py_compile 只查语法不查导入，故这里直接校验导入行，防止复发。
+        let core_line = QT_GALLERY_SCRIPT
+            .lines()
+            .find(|l| l.contains("from PyQt5.QtCore import"))
+            .expect("须有 QtCore 导入");
+        // QtCore 块是多行括号导入，取到闭合括号为止
+        let core_start = QT_GALLERY_SCRIPT.find(core_line).unwrap();
+        let core_end = QT_GALLERY_SCRIPT[core_start..]
+            .find(')')
+            .map(|i| core_start + i)
+            .unwrap();
+        let core_block = &QT_GALLERY_SCRIPT[core_start..=core_end];
+        for name in ["QTimer", "pyqtSignal", "QProcess", "QObject"] {
+            assert!(core_block.contains(name), "QtCore 导入缺少: {}", name);
+        }
+        // QProcess/QObject 绝不能出现在 QtWidgets 导入块里
+        let w_start = QT_GALLERY_SCRIPT.find("from PyQt5.QtWidgets import").unwrap();
+        let w_end = QT_GALLERY_SCRIPT[w_start..].find(')').map(|i| w_start + i).unwrap();
+        let widgets_block = &QT_GALLERY_SCRIPT[w_start..=w_end];
+        assert!(!widgets_block.contains("QProcess"), "QProcess 不属于 QtWidgets");
+        assert!(!widgets_block.contains("QObject"), "QObject 不属于 QtWidgets");
+    }
+
+    #[test]
+    fn local_wallpaper_uses_original_path_and_daily_only_bing() {
+        // 本地导入的壁纸直接引用原文件，不复制进软件图库；
+        // /img 读取时本地图走 file:// 原路径，必应图走画廊缓存。
+        let route = include_str!("gallery.rs");
+        let img_start = route.find("if let Some(rest) = path.strip_prefix(\"/img/\")").unwrap();
+        let img_end = route.find("} else if let Some(rest) = path.strip_prefix(\"/set/\")").unwrap();
+        let img_route = &route[img_start..img_end];
+        assert!(img_route.contains("starts_with(\"file://\")"),
+                "/img 须对本地图读原路径");
+        assert!(img_route.contains("gallery_path(&item.meta)"),
+                "必应图仍走画廊缓存");
+
+        let import_start = route.find("fn import_local(").unwrap();
+        let import_end = route.find("fn set_wallpaper(").unwrap();
+        let import = &route[import_start..import_end];
+        assert!(!import.contains("std::fs::write(&dest"),
+                "本地图不应复制进壁纸目录");
+        assert!(!import.contains("std::fs::write(&thumb"),
+                "本地图不应复制进画廊缓存");
+
+        // 「每日壁纸」视图只显示必应：前端 all 视图排除 local_ 前缀。
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("not x.get(\"d\", \"\").startswith(\"local_\")"),
+                "每日壁纸视图须排除本地导入图");
+    }
+
+    #[test]
+    fn qt_startup_handshake_does_not_drop_first_click() {
+        // 首次点击「没反应」根因：spawn 成功后永久占用 QT_SPAWNING，
+        // 预热进程尚未监听控制端口时点击会拿不到标志而直接放弃。
+        let src = include_str!("gallery.rs");
+        let start = src.find("fn spawn_qt_gallery").unwrap();
+        let end = src.find("/// 向常驻的 PyQt5 画廊发一行控制命令").unwrap();
+        let spawn = &src[start..end];
+        assert!(spawn.contains("if qt_ctrl_alive()"),
+                "已有常驻进程时不应重复 spawn");
+        assert!(spawn.contains("QT_SPAWN_COOLDOWN_MS"),
+                "刚拉起过应进入冷却期，避免两个进程抢控制端口");
+        assert!(spawn.contains("QT_SPAWNING.store(false, Ordering::Release);"),
+                "无论成败都须释放拉起标志");
+        let open_start = src.find("pub fn open(").unwrap();
+        let open = &src[open_start..];
+        assert!(open.contains("0..200"),
+                "首次冷启动等待窗口须足够长（原 1.5s 太短）");
     }
 
     #[test]

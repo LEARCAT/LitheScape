@@ -1,13 +1,15 @@
 //! LitheScape 轻格壁纸：API、下载、壁纸设置
 
 use crate::config::{
-    load_history, load_state, save_dir, save_state, Config, HistoryItem, MetaInfo, State,
+    load_fav_slideshow, load_history, load_state, save_dir, save_fav_slideshow, save_state, Config,
+    HistoryItem, MetaInfo, State,
 };
 use reqwest::blocking::Client;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// 单个外部命令的最长等待时间。DDE 的 DBus 服务在异常时可能永不回复，
@@ -19,20 +21,21 @@ const API_URL: &str = "https://www.bing.com/HPImageArchive.aspx";
 const BING_BASE: &str = "https://www.bing.com";
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-/// 必应支持的图片尺寸档（从大到小），用于按屏幕宽度自适应选图
-const RESOLUTIONS: &[(&str, u32)] = &[
-    ("UHD", 2560),
-    ("1920x1080", 1600),
-    ("1366x768", 1100),
-    ("1280x720", 0),
-];
+/// 必应支持的图片尺寸档（从大到小），下载失败时逐档回退。
+/// 原先元组第二项是「屏幕宽度阈值」，但全项目从未读取，已简化为纯名称列表。
+const RESOLUTIONS: &[&str] = &["UHD", "1920x1080", "1366x768", "1280x720"];
 
-fn client() -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent(UA)
-        .build()
-        .unwrap_or_else(|_| Client::new())
+/// reqwest blocking Client 自带连接池与 TLS 会话复用。原先每次请求都新建 Client，
+/// 等于每次都重建内部 runtime 和 TCP 连接（一轮下载最多建 4 个）。改为全局单例。
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent(UA)
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
 }
 
 /// 解析最终使用的分辨率档。
@@ -100,7 +103,7 @@ fn image_url_for(urlbase: &str, raw_url: &str, res: &str) -> String {
 
 /// 从直链反推 urlbase（去掉末尾的 _<档位>.jpg）
 fn urlbase_from(image_url: &str) -> Option<&str> {
-    for (name, _) in RESOLUTIONS {
+    for name in RESOLUTIONS {
         let suffix = format!("_{name}.jpg");
         if let Some(base) = image_url.strip_suffix(&suffix) {
             return Some(base);
@@ -114,7 +117,7 @@ fn candidate_urls(image_url: &str) -> Vec<String> {
     match urlbase_from(image_url) {
         Some(base) => RESOLUTIONS
             .iter()
-            .map(|(name, _)| format!("{base}_{name}.jpg"))
+            .map(|name| format!("{base}_{name}.jpg"))
             .collect(),
         None => vec![image_url.to_string()],
     }
@@ -134,7 +137,7 @@ fn download_best_image(candidates: &[String], dest: &Path) -> Result<String, Str
 
 /// 从实际直链判断分辨率档，用于缓存文件名。
 fn resolution_from_url(image_url: &str) -> String {
-    for (name, _) in RESOLUTIONS {
+    for name in RESOLUTIONS {
         if image_url.ends_with(&format!("_{name}.jpg")) {
             return (*name).to_string();
         }
@@ -189,6 +192,16 @@ fn slug(url: &str) -> String {
         .collect::<String>()
         .trim_matches('_')
         .to_string()
+}
+
+/// 壁纸对应的本地文件路径。
+/// 用户导入的本地壁纸 image_url 是 file:// 原路径，直接引用、不复制进软件图库；
+/// 必应壁纸仍按归档规则解析到save_dir。文件不存在也不重新下载本地图。
+pub fn wallpaper_file(meta: &MetaInfo, image_url: &str) -> PathBuf {
+    if let Some(p) = image_url.strip_prefix("file://") {
+        return PathBuf::from(p);
+    }
+    image_path(meta, image_url)
 }
 
 pub fn image_path(meta: &MetaInfo, image_url: &str) -> PathBuf {
@@ -339,6 +352,23 @@ pub fn set_wallpaper(path: &Path) -> bool {
     ok
 }
 
+/// 用户主动设壁纸后，重置收藏轮播的计时基准。
+///
+/// 根因：开机闪变来自「实际壁纸」与「轮播记录」不一致——用户在画廊手动设了
+/// 某张壁纸（state.last_date 更新），但收藏轮播的 last_switch/last_enddate 仍是
+/// 更早一次切换留下的旧值。下次开机轮播一启动就判定「间隔早已到期」，立刻把
+/// 壁纸切成 last_enddate 指向的旧收藏，随后又被纠正回来，表现为闪一下。
+/// 统一在每次成功设壁纸后把轮播基准对齐到当前壁纸与当前时刻，即可根治。
+pub fn sync_rotation_baseline(enddate: &str) {
+    let mut c = load_fav_slideshow();
+    if !c.enabled {
+        return;
+    }
+    c.last_switch = chrono::Local::now().timestamp().to_string();
+    c.last_enddate = enddate.to_string();
+    save_fav_slideshow(&c);
+}
+
 /// 执行一次换壁纸，返回展示用的描述文字
 pub fn apply(index: i32, force: bool, cfg: &Config) -> Result<String, String> {
     // Bing 接口只给最近 8 天（idx 再大返回重复数据）。翻页到更早的日期时，
@@ -386,6 +416,9 @@ pub fn apply(index: i32, force: bool, cfg: &Config) -> Result<String, String> {
     state.wallpaper_view = "all".into();
     state.meta.insert(index.to_string(), meta.clone());
     save_state(&state);
+    // 同步轮播基准：本次是用户/定时主动切到该壁纸，轮播应从这张重新计时，
+    // 避免下次启动时用旧时间戳误判到期而闪变。
+    sync_rotation_baseline(&meta.enddate);
 
     Ok(if meta.copyright.is_empty() {
         meta.title
@@ -401,10 +434,14 @@ pub fn apply_from_preview(
     index: i32,
     view: &str,
 ) -> Result<String, String> {
-    let dest = image_path(meta, image_url);
-    if !dest.exists() {
+    let dest = wallpaper_file(meta, image_url);
+    // 本地壁纸直接引用原文件，不下载；已存在的归档图也跳过下载。
+    if !dest.exists() && !image_url.starts_with("file://") {
         let candidates = candidate_urls(image_url);
         let _ = download_best_image(&candidates, &dest)?;
+    }
+    if !dest.exists() {
+        return Err("壁纸文件不存在".into());
     }
     let mut state: State = load_state();
     if !set_wallpaper(&dest) {
@@ -419,6 +456,8 @@ pub fn apply_from_preview(
     state.wallpaper_view = view.into();
     state.meta.insert(index.to_string(), meta.clone());
     save_state(&state);
+    // 同步轮播基准：画廊选图/收藏轮播都走这里，切换后从当前壁纸重新计时。
+    sync_rotation_baseline(&meta.enddate);
 
     Ok(if meta.copyright.is_empty() {
         meta.title.clone()
@@ -553,12 +592,11 @@ pub fn notify(title: &str, body: &str) {
         .spawn();
 }
 
-/// 发送/更新一条可显示进度条的通知，返回通知 id 供后续原地替换。
+/// 发送一条带 replaces_id 的通知，返回通知 id 供后续替换。
 ///
-/// 用 gdbus 直接调 org.freedesktop.Notifications.Notify：
-///   · replaces_id 传上次返回的 id，可在同一条通知上更新，不刷屏；
-///   · hints 里的 value(int32) 让支持的服务显示进度条。
-/// percent=0 或解析失败时退回普通 notify（不带进度条）。
+/// 用 gdbus 直接调 org.freedesktop.Notifications.Notify。deepin 的通知中心
+/// 不渲染 value 进度条，调用方现在只用「头（检查中）+ 尾（结果）」两条通知，
+/// percent 参数保留为接口兼容（0/100），不再有逐百分比推送的分支。
 pub fn notify_progress(title: &str, body: &str, percent: u32, replaces_id: u32) -> Option<u32> {
     let pct = percent.min(100) as i32;
     let hints = format!("{{'value': <int32 {pct}>}}");
@@ -638,5 +676,30 @@ mod tests {
         let urls = candidate_urls(url);
         assert!(urls[0].ends_with("_UHD.jpg"));
         assert_eq!(resolution_from_url(&urls[0]), "UHD");
+    }
+
+    #[test]
+    fn every_wallpaper_apply_syncs_rotation_baseline() {
+        // 防止回归：开机闪变的根因是实际壁纸与轮播基准不同步。
+        // 三个入口（每日壁纸/画廊选图、启动对齐）都必须调用同步函数。
+        let src = include_str!("bing.rs");
+        // 分别切出两个 apply 函数体（到下一个 pub fn 为止），各自须含一次同步调用。
+        let apply_body = &src[src.find("pub fn apply(").unwrap()
+            ..src.find("pub fn apply_from_preview(").unwrap()];
+        let preview_body = &src[src.find("pub fn apply_from_preview(").unwrap()
+            ..src.find("/// 应用一张收藏壁纸").unwrap()];
+        assert!(apply_body.contains("sync_rotation_baseline(&meta.enddate)"),
+                "apply 须同步轮播基准");
+        assert!(preview_body.contains("sync_rotation_baseline(&meta.enddate)"),
+                "apply_from_preview 须同步轮播基准");
+        let sync = &src[src.find("pub fn sync_rotation_baseline").unwrap()..];
+        assert!(sync.contains("last_switch = chrono::Local::now()"),
+                "同步须重置计时起点为当前时刻");
+        assert!(sync.contains("last_enddate = enddate"),
+                "同步须把切换基准对齐到当前壁纸");
+
+        let main_src = include_str!("main.rs");
+        assert!(main_src.contains("bing::sync_rotation_baseline(&config::load_state().last_date)"),
+                "启动时须按当前实际壁纸对齐轮播基准");
     }
 }
