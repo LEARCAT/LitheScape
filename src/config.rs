@@ -1,8 +1,23 @@
 //! 配置与状态持久化
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// 从 JSON 文件载入配置：读失败/解析失败一律回退到默认值。
+fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+///  pretty JSON 原子写盘；序列化或写盘失败静默忽略（配置丢失不影响主流程）。
+fn save_json<T: Serialize + ?Sized>(path: &Path, value: &T) {
+    if let Ok(s) = serde_json::to_string_pretty(value) {
+        let _ = atomic_write(path, &s);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +37,9 @@ impl Default for Config {
     }
 }
 
+/// 视图壁纸记忆的默认值：-1 表示该视图尚未记录过。
+fn default_pick() -> i32 { -1 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct State {
@@ -35,6 +53,12 @@ pub struct State {
     /// 壁纸是在哪个画廊视图设置的：all=全部壁纸，fav=我的收藏。
     /// 托盘左键据此打开对应视图；空串为老版本状态，按 wallpaper_mode 推断。
     pub wallpaper_view: String,
+    /// 各画廊视图上次「设为壁纸」的 index，供点标签时恢复该模式壁纸。
+    /// -1 表示该视图还没记录过（老版本升级上来时按 -1 处理）。
+    #[serde(default = "default_pick")]
+    pub daily_pick: i32,
+    #[serde(default = "default_pick")]
+    pub fav_pick: i32,
     /// 每一天的元信息，键为 idx (0..=7)
     pub meta: std::collections::HashMap<String, MetaInfo>,
 }
@@ -94,19 +118,14 @@ pub fn favorites_path() -> PathBuf {
 
 /// 读取收藏列表，按日期倒序（最新在前）。
 pub fn load_favorites() -> Vec<HistoryItem> {
-    let mut items: Vec<HistoryItem> = fs::read_to_string(favorites_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut items: Vec<HistoryItem> = load_json(&favorites_path());
     items.retain(|h| !h.meta.enddate.is_empty());
     items.sort_by(|a, b| b.meta.enddate.cmp(&a.meta.enddate));
     items
 }
 
 pub fn save_favorites(items: &[HistoryItem]) {
-    if let Ok(s) = serde_json::to_string_pretty(items) {
-        let _ = atomic_write(&favorites_path(), &s);
-    }
+    save_json(&favorites_path(), items);
 }
 
 /// 指定日期是否已收藏
@@ -147,6 +166,119 @@ pub(crate) fn is_favorite_mode_from(st: &State) -> bool {
     is_favorite_from(st)
 }
 
+/// 桌面天气浮层配置（独立 JSON，避免动壁纸主配置）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherConfig {
+    /// 是否显示桌面时间天气浮层
+    pub enabled: bool,
+    /// 卡片规格：big / small
+    pub size: String,
+    /// 卡片位置：top-right / bottom-right（默认右上）
+    pub position: String,
+    /// 城市名（自动定位或手动选择后回填，仅用于展示与 MSN 链接）
+    pub city: String,
+    /// 行政区/省份，MSN 链接用
+    pub admin: String,
+    /// 纬度
+    pub lat: f64,
+    /// 经度
+    pub lon: f64,
+    /// 是否由 IP 自动定位得到（手动选择后置 false，不再被自动覆盖）
+    pub auto_located: bool,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            size: "big".into(),
+            position: "top-right".into(),
+            city: String::new(),
+            admin: String::new(),
+            lat: 0.0,
+            lon: 0.0,
+            auto_located: true,
+        }
+    }
+}
+
+/// 每日壁纸模式：开启后每天自动换成必应当天那张；关闭则保持用户当前选的
+/// 每日壁纸不自动换。若用户在「我的收藏」里设了壁纸，则改走收藏轮换逻辑，
+/// 同时把本开关置为 false（由 set_wallpaper 视图=fav 时自动关闭）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyMode {
+    pub enabled: bool,
+    /// 上次执行所在日期 YYYYMMDD，避免一天内重复触发
+    pub last_date: String,
+    /// 切到「我的收藏」前的每日开关状态，供切回每日标签时「恢复策略」用。
+    /// 老配置缺此字段时默认 true（默认每日是开的）。
+    pub snapshot_enabled: bool,
+}
+
+impl Default for DailyMode {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            last_date: String::new(),
+            snapshot_enabled: true,
+        }
+    }
+}
+
+pub fn weather_path() -> PathBuf {
+    home_dir().join(".local/state/lithescape/weather.json")
+}
+
+pub fn load_weather() -> WeatherConfig {
+    load_json(&weather_path())
+}
+
+pub fn save_weather(cfg: &WeatherConfig) {
+    save_json(&weather_path(), cfg);
+}
+
+pub fn daily_mode_path() -> PathBuf {
+    home_dir().join(".local/state/lithescape/daily-mode.json")
+}
+
+pub fn load_daily_mode() -> DailyMode {
+    load_json(&daily_mode_path())
+}
+
+pub fn save_daily_mode(cfg: &DailyMode) {
+    save_json(&daily_mode_path(), cfg);
+}
+
+/// 切到「我的收藏」前备份每日开关状态，供切回每日标签时恢复。
+/// 只在开关仍开启时更新快照，避免收藏态下反复关闭把快照污染成 false。
+pub fn backup_daily_enabled() {
+    let mut c = load_daily_mode();
+    if c.enabled {
+        c.snapshot_enabled = true;
+        save_daily_mode(&c);
+    }
+}
+
+/// 首次初始化：仅在配置文件不存在时执行，绝不覆盖用户已有设置。
+/// 默认开启每日壁纸；但若用户当前壁纸来自「我的收藏」，则关闭该开关，
+/// 避免全新功能在升级后把用户正在用的收藏壁纸替换掉。
+pub fn init_defaults_once() {
+    if !daily_mode_path().exists() {
+        let st = load_state();
+        let mut d = DailyMode::default();
+        if st.wallpaper_mode == "favorite" {
+            d.enabled = false;
+        }
+        d.last_date = chrono::Local::now().format("%Y%m%d").to_string();
+        save_daily_mode(&d);
+    }
+    if !weather_path().exists() {
+        save_weather(&WeatherConfig::default());
+    }
+}
+
 /// 收藏壁纸自动更换配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,16 +312,11 @@ pub fn fav_slideshow_path() -> PathBuf {
 }
 
 pub fn load_fav_slideshow() -> FavSlideshow {
-    fs::read_to_string(fav_slideshow_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(&fav_slideshow_path())
 }
 
 pub fn save_fav_slideshow(cfg: &FavSlideshow) {
-    if let Ok(s) = serde_json::to_string_pretty(cfg) {
-        let _ = atomic_write(&fav_slideshow_path(), &s);
-    }
+    save_json(&fav_slideshow_path(), cfg);
 }
 
 /// login/wake 由启动或对应事件触发，不参与 5 秒一次的计时轮询。
@@ -239,38 +366,25 @@ fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 pub fn load_config() -> Config {
-    fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(&config_path())
 }
 
 pub fn load_state() -> State {
-    fs::read_to_string(state_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(&state_path())
 }
 
 pub fn save_state(state: &State) {
-    if let Ok(s) = serde_json::to_string_pretty(state) {
-        let _ = atomic_write(&state_path(), &s);
-    }
+    save_json(&state_path(), state);
 }
 
 /// 读取历史归档
 pub fn load_history() -> Vec<HistoryItem> {
-    fs::read_to_string(history_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(&history_path())
 }
 
 /// 保存历史归档
 pub fn save_history(items: &[HistoryItem]) {
-    if let Ok(s) = serde_json::to_string_pretty(items) {
-        let _ = atomic_write(&history_path(), &s);
-    }
+    save_json(&history_path(), items);
 }
 
 /// 把新拉取的壁纸合并进归档：按 enddate 去重，按日期倒序（最新在前），
