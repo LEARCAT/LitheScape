@@ -1,8 +1,9 @@
 //! 软件更新：从 Gitee / GitHub Releases 探测最新版，下载 deb 并安装。
 //!
 //! 设计参考 LitheZones（同项目的成熟实现）：
-//!   · Gitee Release 不支持自定义附件，只能拿版本号；deb 从 GitHub Release
-//!     的 assets 取，GitHub 不可用时按约定拼标准下载路径。
+//!   · Gitee / GitHub 两端 Release 都探测，版本取较高者，避免某一端发布
+//!     落后导致漏报新版；两端 assets 都带 deb 下载地址（Gitee 通过
+//!     /releases/{id}/attach_files 上传，匿名可读），平手优先 Gitee。
 //!   · 安装不追求零交互：先试 sudo -n（免密静默），失败再 pkexec（弹一次
 //!     系统密码框），最后退回 xdg-open 让系统安装器接管。密码不经本程序。
 //!   · 所有网络/安装动作都在 spawn_blocking 线程里，不卡托盘主循环。
@@ -95,8 +96,9 @@ fn json_deb_url(text: &str) -> Option<String> {
     None
 }
 
-/// 探测最新 Release：对齐 LitheZones —— Gitee 为主（版本 + deb 地址），
-/// GitHub 只作双保险；两侧都取不到 deb 时按约定拼 Gitee 标准下载路径。
+/// 探测最新 Release：对齐 LitheZones —— 两端都查、版本取较高者；
+/// 平手优先 Gitee 附件（国内下载稳），缺 deb 地址时用另一侧补齐；
+/// 两侧都取不到 deb 时按约定拼 Gitee 标准下载路径。
 /// 检查结果：release 为 Some 表示有新版；remote_version 是远端 tag 版本（拿不到为 None）。
 /// 用于区分「已是最新」与「网络不可达」，两者在 prepare_update 里提示不同。
 struct CheckOutcome {
@@ -115,6 +117,30 @@ fn parse_release(text: &str) -> Option<Release> {
     })
 }
 
+/// 两端 Release 取较高版本：避免某一端发布落后导致漏报新版；
+/// 版本相同优先 Gitee 附件（国内下载稳），缺 deb 地址时用另一侧补齐。
+/// 解析失败的版本按 0.0.0 处理，保守选择另一侧或 Gitee。
+fn pick_release(gitee: Option<Release>, github: Option<Release>) -> Option<Release> {
+    match (gitee, github) {
+        (Some(gt), Some(gh)) => {
+            let gt_v = parse_version(&gt.version).unwrap_or([0, 0, 0]);
+            let gh_v = parse_version(&gh.version).unwrap_or([0, 0, 0]);
+            if gt_v >= gh_v {
+                let mut r = gt;
+                if r.deb_url.is_none() {
+                    r.deb_url = gh.deb_url;
+                }
+                Some(r)
+            } else {
+                Some(gh)
+            }
+        }
+        (Some(gt), None) => Some(gt),
+        (None, Some(gh)) => Some(gh),
+        (None, None) => None,
+    }
+}
+
 fn check_with_status(current: &str) -> CheckOutcome {
     let github = http_get(&github_latest(), 25).and_then(|t| parse_release(&t));
     let gitee = http_get(&gitee_latest(), 20).and_then(|t| parse_release(&t));
@@ -124,16 +150,9 @@ fn check_with_status(current: &str) -> CheckOutcome {
         .as_ref()
         .or(github.as_ref())
         .map(|r| r.version.clone());
-    let mut release = match (gitee, github) {
-        (Some(gt), gh) => {
-            let mut r = gt;
-            if r.deb_url.is_none() {
-                r.deb_url = gh.and_then(|g| g.deb_url);
-            }
-            r
-        }
-        (None, Some(gh)) => gh,
-        (None, None) => {
+    let mut release = match pick_release(gitee, github) {
+        Some(r) => r,
+        None => {
             return CheckOutcome {
                 release: None,
                 remote_version: None,
@@ -441,6 +460,67 @@ mod tests {
             json_deb_url(text).as_deref(),
             Some("https://gitee.com/learcat/lithescape/releases/download/v0.1.4/lithescape_0.1.4_amd64.deb")
         );
+    }
+
+    fn rel(v: &str, url: Option<&str>) -> Release {
+        Release {
+            version: v.into(),
+            deb_url: url.map(|s| s.into()),
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn pick_release_takes_higher_version() {
+        // GitHub 端更高 → 取 GitHub（含其附件）。
+        let r = pick_release(
+            Some(rel("0.2.68", Some("https://gitee/old.deb"))),
+            Some(rel("0.2.69", Some("https://github/new.deb"))),
+        )
+        .unwrap();
+        assert_eq!(r.version, "0.2.69");
+        assert_eq!(r.deb_url.as_deref(), Some("https://github/new.deb"));
+
+        // Gitee 端更高 → 取 Gitee。
+        let r = pick_release(
+            Some(rel("0.2.70", Some("https://gitee/new.deb"))),
+            Some(rel("0.2.69", Some("https://github/old.deb"))),
+        )
+        .unwrap();
+        assert_eq!(r.version, "0.2.70");
+        assert_eq!(r.deb_url.as_deref(), Some("https://gitee/new.deb"));
+    }
+
+    #[test]
+    fn pick_release_ties_prefer_gitee_and_fill_missing_deb() {
+        // 平手优先 Gitee。
+        let r = pick_release(
+            Some(rel("0.2.69", Some("https://gitee/x.deb"))),
+            Some(rel("0.2.69", Some("https://github/x.deb"))),
+        )
+        .unwrap();
+        assert_eq!(r.deb_url.as_deref(), Some("https://gitee/x.deb"));
+
+        // 选中的 Gitee 缺 deb → 用 GitHub 补齐。
+        let r = pick_release(
+            Some(rel("0.2.69", None)),
+            Some(rel("0.2.69", Some("https://github/x.deb"))),
+        )
+        .unwrap();
+        assert_eq!(r.deb_url.as_deref(), Some("https://github/x.deb"));
+    }
+
+    #[test]
+    fn pick_release_single_side_and_none() {
+        assert_eq!(
+            pick_release(Some(rel("0.2.69", None)), None).unwrap().version,
+            "0.2.69"
+        );
+        assert_eq!(
+            pick_release(None, Some(rel("0.2.70", None))).unwrap().version,
+            "0.2.70"
+        );
+        assert!(pick_release(None, None).is_none());
     }
 
     #[test]
