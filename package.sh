@@ -21,16 +21,23 @@ DEV_ROOT="$(dirname "$HERE")/lithescape"
 # 源码与编译产物可能分别在发布仓库或开发目录，逐个探测。
 SRC_ROOT=""
 BINARY=""
+BINARY_MTIME=0
 for cand in "$REPO_ROOT" "$DEV_ROOT"; do
     [ -f "$cand/Cargo.toml" ] || continue
     [ -z "$SRC_ROOT" ] && SRC_ROOT="$cand"
     if [ -f "$cand/lithescape" ]; then
-        BINARY="$cand/lithescape"
-        break
+        # 两个目录可能各有一份历史产物，必须取最后编译的那份，
+        # 否则会把发布仓库里的旧二进制打进新版本（曾踩过此坑）。
+        mtime=$(stat -c %Y "$cand/lithescape" 2>/dev/null || echo 0)
+        if [ "$mtime" -gt "$BINARY_MTIME" ]; then
+            BINARY_MTIME="$mtime"
+            BINARY="$cand/lithescape"
+        fi
     fi
 done
 [ -n "$SRC_ROOT" ] || { echo "找不到源码根目录（Cargo.toml）"; exit 1; }
 [ -n "$BINARY" ] || { echo "找不到编译产物，请先运行 ./build.sh"; exit 1; }
+echo "==> 使用编译产物: $BINARY ($(date -d "@$BINARY_MTIME" '+%F %T'))"
 cd "$SRC_ROOT"
 
 # 从 Cargo.toml [package] 段读取 version
