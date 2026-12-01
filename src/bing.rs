@@ -454,8 +454,26 @@ pub fn apply_from_preview(
     state.wallpaper_mode = "favorite".into();
     // 记住是在哪个视图设的，托盘左键据此打开对应视图
     state.wallpaper_view = view.into();
+    // 记住该视图上次设的壁纸，供点标签时恢复各自模式的壁纸（重启后仍保留）。
+    // 手动点选设的壁纸仍算「用户选定」（wallpaper_mode=favorite），这里只记位置。
+    if view == "fav" {
+        state.fav_pick = index;
+    } else {
+        state.daily_pick = index;
+    }
     state.meta.insert(index.to_string(), meta.clone());
     save_state(&state);
+    // 用户在「我的收藏」里设壁纸 → 改走收藏轮播逻辑，同时关闭「每日壁纸」开关，
+    // 避免两套自动更换逻辑打架（每日壁纸线程仍在跑就会把收藏壁纸换掉）。
+    if view == "fav" {
+        // 关闭前先备份开关状态，供切回每日标签时恢复（恢复策略）。
+        crate::config::backup_daily_enabled();
+        let mut d = crate::config::load_daily_mode();
+        if d.enabled {
+            d.enabled = false;
+            crate::config::save_daily_mode(&d);
+        }
+    }
     // 同步轮播基准：画廊选图/收藏轮播都走这里，切换后从当前壁纸重新计时。
     sync_rotation_baseline(&meta.enddate);
 
