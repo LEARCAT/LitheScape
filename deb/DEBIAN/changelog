@@ -1,3 +1,10 @@
+lithescape (0.2.70) unstable; urgency=medium
+
+  * 更新器改为 Gitee / GitHub 两端都探测、版本取较高者，避免某一端
+    Release 发布落后导致漏报新版；平手优先 Gitee 附件，缺则另一端补齐。
+
+ -- 轻格壁纸 <lithescape@local>  Tue, 01 Dec 2026 14:15:29 +0800
+
 lithescape (0.2.69) unstable; urgency=medium
 
   * 根治城市搜索弹窗四角的矩形白角：改用自绘圆角顶层窗口
