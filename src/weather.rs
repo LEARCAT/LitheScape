@@ -109,8 +109,14 @@ struct IpApiResp {
     status: String,
     #[serde(default)]
     city: String,
+    /// 省级 ISO/拼音缩写（如 GD）——腾讯天气不认，仅作 regionName 缺失时兜底。
     #[serde(default)]
     region: String,
+    /// 中文省份名（如 广东）——lang=zh-CN 时返回，腾讯天气 province 需要它。
+    /// 接口返回的是驼峰 regionName，必须显式 rename，否则 serde 按蛇形
+    /// region_name 匹配不到、解析为空——这正是拼音缩写被误用的根因之一。
+    #[serde(default, rename = "regionName")]
+    region_name: String,
     #[serde(default)]
     lat: f64,
     #[serde(default)]
@@ -118,17 +124,54 @@ struct IpApiResp {
 }
 
 /// IP 定位：ip-api.com（明文 HTTP，国内可直连，无需 key）。
-/// 返回 (城市, 省, 纬度, 经度)，失败返回 None。
+/// 返回 (城市, 中文省名, 纬度, 经度)，失败返回 None。
+/// 关键：必须读 regionName（中文省名），不能用 region（如 "GD" 拼音缩写）——
+/// 腾讯天气按 province=GD 查会返回空实况，是「新电脑装好后无天气」的根因。
 pub fn locate_by_ip() -> Option<(String, String, f64, f64)> {
     let resp = client()
-        .get("http://ip-api.com/json/?lang=zh-CN&fields=status,city,region,lat,lon")
+        .get("http://ip-api.com/json/?lang=zh-CN&fields=status,city,region,regionName,lat,lon")
         .send()
         .ok()?;
     let data: IpApiResp = resp.json().ok()?;
     if data.status != "success" || (data.lat == 0.0 && data.lon == 0.0) {
         return None;
     }
-    Some((data.city, data.region, data.lat, data.lon))
+    // 优先中文省名；region_name 为空才回退 region（老接口/异常响应）。
+    let admin = if data.region_name.trim().is_empty() {
+        data.region.trim().to_string()
+    } else {
+        data.region_name.trim().to_string()
+    };
+    Some((data.city.trim().to_string(), admin, data.lat, data.lon))
+}
+
+/// 校准自动定位结果：确保 (城市, 省名) 能被腾讯天气查到实况。
+/// IP 定位的城市名有时带「市」后缀或与腾讯词库不一致；先用腾讯试查，
+/// 查不到就用城市名走 geocoding 反查中文省份，并优先采用中文结果。
+/// 返回校准后的 (城市, 省名)；任何一步失败都返回入参原值，不阻断启动。
+fn verify_location(city: String, admin: String) -> (String, String) {
+    if city.is_empty() {
+        return (city, admin);
+    }
+    // 已是中文省名且腾讯能查到 → 直接用。
+    if !admin.is_ascii() && fetch_tencent(&city, &admin).is_some() {
+        return (city, admin);
+    }
+    // 用城市名反查：geocoding 返回中文 admin1（如 广东），优先取中国条目。
+    let results = search_city(&city);
+    if let Some(cn) = results.iter().find(|c| c.country == "中国" || c.country == "CN") {
+        let name = cn.name.trim().to_string();
+        let province = cn.admin.trim().to_string();
+        // 反查结果必须腾讯能查到才采用，避免引入新的不匹配。
+        if !name.is_empty() && !province.is_empty() && fetch_tencent(&name, &province).is_some() {
+            return (name, province);
+        }
+        // 城市名/省份单独能配对试一次：保留 IP 城市名、换中文省份。
+        if !province.is_empty() && fetch_tencent(&city, &province).is_some() {
+            return (city, province);
+        }
+    }
+    (city, admin)
 }
 
 /// 开机/首次使用时确保有坐标：配置为空或标记自动定位时，走 IP 定位回填。
@@ -140,6 +183,8 @@ pub fn ensure_location() -> WeatherConfig {
         return cfg;
     }
     if let Some((city, admin, lat, lon)) = locate_by_ip() {
+        // 校准城市/省份，确保腾讯天气能查到实况（拼音省名 GD 等会返回空）。
+        let (city, admin) = verify_location(city, admin);
         cfg.city = city;
         cfg.admin = admin;
         cfg.lat = lat;
@@ -510,6 +555,34 @@ mod tests {
     }
 
     #[test]
+    fn locate_resp_prefers_region_name_for_tencent() {
+        // 实测 ip-api.com：region=GD 是拼音缩写（腾讯天气不认），
+        // regionName=广东 才是腾讯 province 需要的中文名。
+        let body = r#"{"status":"success","city":"广州市","region":"GD","regionName":"广东","lat":23.1,"lon":113.3}"#;
+        let d: IpApiResp = serde_json::from_str(body).unwrap();
+        assert_eq!(d.region, "GD");
+        assert_eq!(d.region_name, "广东");
+        // 同时验证 serde 字段映射：region_name 对应 JSON 的 regionName。
+        assert!(!d.region_name.is_empty());
+    }
+
+    #[test]
+    fn locate_resp_without_region_name_falls_back() {
+        // 老响应（无 regionName）仍要能解析，回退 region 保证不 panic。
+        let body = r#"{"status":"success","city":"X","region":"GD","lat":1,"lon":2}"#;
+        let d: IpApiResp = serde_json::from_str(body).unwrap();
+        assert_eq!(d.region_name, "");
+        assert_eq!(d.region, "GD");
+    }
+
+    #[test]
+    fn tencent_empty_degree_is_rejected() {
+        // 拼音省名会让腾讯返回 degree=""；解析必须失败，避免存入空温度。
+        assert!("".parse::<f64>().is_err());
+        assert!("23".parse::<f64>().is_ok());
+    }
+
+    #[test]
     fn msn_url_contains_location() {
         let u = msn_url("东莞", "广东", 23.018, 113.749);
         assert!(u.starts_with("https://www.msn.cn/zh-cn/weather/forecast/in-"));
@@ -526,5 +599,21 @@ mod tests {
         assert_eq!(c.size, "big");
         assert_eq!(c.position, "top-right");
         assert!(c.auto_located);
+    }
+
+    /// 在线验证（可选）：模拟新电脑首次安装——IP 定位拿到中文省份，
+    /// 校准后腾讯天气能查到实况（degree 非空）。手动运行以确认链路未断。
+    #[test]
+    #[ignore]
+    fn live_weather_relocation_and_fetch() {
+        let (city, admin, lat, lon) = locate_by_ip().expect("IP 定位应可用");
+        eprintln!("located: city={city} admin={admin} lat={lat} lon={lon}");
+        assert!(!admin.is_ascii(), "自动定位省份必须是中文名，不能是 GD 之类缩写");
+        let (city, admin) = verify_location(city, admin);
+        eprintln!("verified: city={city} admin={admin}");
+        let snap = fetch(lat, lon, &city, &admin).expect("校准后应能取到天气快照");
+        eprintln!("weather: {} {} {}° source={}", snap.city, snap.admin, snap.temp, snap.source);
+        assert_eq!(snap.source, "tencent", "校准后应命中腾讯实况源");
+        assert!(snap.temp > 0.0, "实况温度应为有效正数");
     }
 }

@@ -1,3 +1,11 @@
+lithescape (0.2.71) unstable; urgency=medium
+
+  * 修复新电脑首次安装后桌面天气无数据：IP 自动定位改读中文省份名
+    regionName（原读拼音缩写 GD，腾讯天气查不到实况）；增加校准步骤，
+    自动定位后用 geocoding 反查中文省份并验证腾讯可查，保证开箱有天气。
+
+ -- 轻格壁纸 <lithescape@local>  Tue, 01 Dec 2026 18:28:01 +0800
+
 lithescape (0.2.70) unstable; urgency=medium
 
   * 更新器改为 Gitee / GitHub 两端都探测、版本取较高者，避免某一端
