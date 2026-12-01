@@ -5,6 +5,7 @@ mod config;
 mod gallery;
 mod tray;
 mod updater;
+mod weather;
 
 use tray::{dispatch_click, BusyState, DbMenu, Shared, SniItem};
 use zbus::zvariant::ObjectPath;
@@ -126,6 +127,12 @@ fn wait_for_install_then_start(deb: &std::path::PathBuf) {
 #[tokio::main]
 async fn main() -> zbus::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+
+    // 首次启动初始化新功能默认值（仅当配置文件不存在，绝不覆盖用户设置）。
+    // 诊断/更新助手等子命令不需要写配置，跳过。
+    if !args.iter().any(|a| a.starts_with("--")) {
+        config::init_defaults_once();
+    }
 
     // 命令行参数：--restore-slideshow 恢复系统壁纸轮播后退出
     if args.iter().any(|a| a == "--restore-slideshow") {
@@ -299,6 +306,18 @@ async fn main() -> zbus::Result<()> {
     // 立刻把壁纸切成旧基准指向的收藏，随后又被用户/启动逻辑纠正回来，
     // 表现为「开机壁纸闪一下又变回去」。从本次启动重新计时即可避免。
     bing::sync_rotation_baseline(&config::load_state().last_date);
+
+    // 天气浮层：后台确保有一次 IP 定位（仅当配置为空且允许自动定位时），
+    // 再按需拉起画廊 Qt 进程并显示浮层。网络操作放后台线程，不阻塞托盘注册。
+    {
+        let port = shared.gallery_port.lock().map(|p| *p).unwrap_or(0);
+        std::thread::spawn(move || {
+            let cfg = weather::ensure_location();
+            if cfg.enabled && port != 0 {
+                crate::gallery::open_weather(port);
+            }
+        });
+    }
 
     tray::spawn_preview_loader(shared.clone());
     // 启动即切今日壁纸（后台线程，不阻塞托盘）

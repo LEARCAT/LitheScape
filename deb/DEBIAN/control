@@ -1,10 +1,12 @@
 Package: lithescape
-Version: 0.2.37
+Version: 0.2.69
 Section: utils
 Priority: optional
 Architecture: amd64
 Depends: libc6 (>= 2.34), python3, python3-pyqt5, xdotool
 Maintainer: LitheScape
-Description: 轻格壁纸 - deepin 下的必应每日壁纸托盘程序
- 自动获取并设置必应每日壁纸，托盘一键更换，支持本地归档的壁纸历史预览、
- 大图画廊、按屏幕分辨率选图与软件更新检查。
+Description: 轻格壁纸 - deepin 桌面壁纸与天气浮层
+ 自动获取必应每日壁纸并支持托盘一键更换、每日自动更换；内置壁纸画廊、
+ 我的收藏、本地图片导入、按分辨率选图、收藏轮播与软件更新检查。
+ 桌面天气浮层支持大/小卡与右上/右下定位，显示时间、腾讯天气实况和七日预报，
+ 点击七日天气可打开当前城市的腾讯天气页面。

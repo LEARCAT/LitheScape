@@ -143,7 +143,17 @@ fn qt_script_path() -> PathBuf {
         .unwrap_or_else(|| cache_dir().join("gallery_qt.py"))
 }
 
+/// 磁盘上的 PyQt5 脚本是否与当前内嵌版本不同（= 用户装了新版）。
+/// 文件不存在时返回 false（首次启动由 ensure_qt_script 正常释放即可）。
+fn qt_script_stale() -> bool {
+    match std::fs::read(qt_script_path()) {
+        Ok(old) => old.as_slice() != QT_GALLERY_SCRIPT.as_bytes(),
+        Err(_) => false,
+    }
+}
+
 /// 释放内嵌的 PyQt5 脚本到缓存目录。内容变化才重写，避免每次启动都写盘。
+/// 旧进程退出由 spawn_qt_gallery 在调用本函数前完成（见 qt_script_stale 处注释）。
 fn ensure_qt_script() -> Option<PathBuf> {
     let path = qt_script_path();
     if let Some(parent) = path.parent() {
@@ -152,8 +162,8 @@ fn ensure_qt_script() -> Option<PathBuf> {
         }
     }
     let want = QT_GALLERY_SCRIPT.as_bytes();
-    let fresh = std::fs::read(&path).map(|b| b == want).unwrap_or(false);
-    if !fresh && std::fs::write(&path, want).is_err() {
+    let old = std::fs::read(&path).ok();
+    if old.as_deref() != Some(want) && std::fs::write(&path, want).is_err() {
         return None;
     }
     Some(path)
@@ -179,6 +189,22 @@ const QT_SPAWN_COOLDOWN_MS: i64 = 3000;
 /// 返回 true 表示「已有进程在监听 / 正在启动中 / 本次成功拉起」；
 /// 返回 false 仅表示确实拉起失败（缺 python3/pyqt5），调用方才应报错退出。
 fn spawn_qt_gallery(port: u16) -> bool {
+    // 版本升级检测必须先于「已有进程就返回」：旧实现把 ensure_qt_script 放在
+    // spawn 分支里，旧进程还活着时 qt_ctrl_alive() 直接 return，脚本永远不更新，
+    // 旧进程一直跑旧脚本。用户升级装新版后旧进程存活 → 切大小出现两个浮层卡片
+    // 重叠（一大一小错开），即「切换大小出现多个卡片」的根因。
+    // 这里每次启动都先比对磁盘脚本与内嵌版本，不一致就发 quit 让旧进程退出、
+    // 轮询等端口释放，再由 ensure_qt_script 覆盖写新脚本。
+    if qt_script_stale() {
+        let _ = send_qt_cmd("quit\n");
+        for _ in 0..30 {
+            if !qt_ctrl_alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = ensure_qt_script();
+    }
     // 已有常驻进程：无需重复拉起。
     if qt_ctrl_alive() {
         return true;
@@ -209,6 +235,11 @@ fn spawn_qt_gallery(port: u16) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // deepin 会话里 QT_QPA_PLATFORM="dxcb;xcb"，但 pip 装的 PyQt5 自带
+            // Qt 插件目录只有 libqxcb.so，没有 dxcb → Qt 启动即报
+            // "Could not find the Qt platform plugin dxcb" 并退出，表现为
+            // 开机后画廊打不开、桌面天气浮层不加载。这里显式钉死 xcb。
+            .env("QT_QPA_PLATFORM", "xcb")
             .spawn()
             .is_ok()
     })();
@@ -264,6 +295,42 @@ pub fn open(port: u16, favorites: bool, cur_wall_id: i32) {
     eprintln!("[warn] PyQt5 画廊控制端口未就绪（等待 5s 超时）");
 }
 
+
+/// 打开画廊「功能设置」视图。
+pub fn open_settings(port: u16) {
+    let cmd = "show\tsettings\n";
+    if send_qt_cmd(cmd) {
+        return;
+    }
+    if !spawn_qt_gallery(port) {
+        return;
+    }
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(25));
+        if send_qt_cmd(cmd) {
+            return;
+        }
+    }
+}
+
+/// 让桌面天气浮层显示/重载。复用画廊同一个 Qt 常驻进程：
+/// 进程在则发 weather 控制命令（毫秒级），不在则先拉起再发。
+pub fn open_weather(port: u16) {
+    let cfg = crate::config::load_weather();
+    let cmd = format!("weather\t{}\t{}\t{}\n", cfg.enabled, cfg.size, cfg.position);
+    if send_qt_cmd(&cmd) {
+        return;
+    }
+    if !spawn_qt_gallery(port) {
+        return;
+    }
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(25));
+        if send_qt_cmd(&cmd) {
+            return;
+        }
+    }
+}
 
 /// 实时从本地归档构造画廊列表（按日期倒序，index 0 最新）。
 /// 归档为空时回退到内存快照，保证首次启动也能显示。
@@ -428,6 +495,230 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         // PyQt5 画廊的数据接口：返回内嵌页面同款 items 数组 + 主题。
         // 数据按「最旧 → 今天」排列，index 仍是真实序号（/img /set /fav 按它查找）。
         let json = gallery_data_json(shared);
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/weather" {
+        // 桌面天气浮层数据：当前天气 + 七日预报快照（带缓存）
+        let snap = crate::weather::snapshot();
+        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/weathercfg" {
+        // 读取天气浮层配置
+        let c = crate::config::load_weather();
+        let json = serde_json::json!({
+            "enabled": c.enabled,
+            "size": c.size,
+            "position": c.position,
+            "city": c.city,
+            "admin": c.admin,
+            "lat": c.lat,
+            "lon": c.lon,
+            "auto_located": c.auto_located,
+        })
+        .to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/weathercfg/set" {
+        // 保存天气浮层配置。enabled/size/city/admin/lat/lon 均可单独更新。
+        let mut c = crate::config::load_weather();
+        if let Some(v) = query_param(&query, "enabled") {
+            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = query_param(&query, "size") {
+            if v == "big" || v == "small" {
+                c.size = v;
+            }
+        }
+        if let Some(v) = query_param(&query, "position") {
+            if v == "top-right" || v == "bottom-right" {
+                c.position = v;
+            }
+        }
+        if let Some(v) = query_param(&query, "city") {
+            c.city = v;
+        }
+        if let Some(v) = query_param(&query, "admin") {
+            c.admin = v;
+        }
+        if let Some(v) = query_param(&query, "lat") {
+            if let Ok(n) = v.parse::<f64>() {
+                c.lat = n;
+            }
+        }
+        if let Some(v) = query_param(&query, "lon") {
+            if let Ok(n) = v.parse::<f64>() {
+                c.lon = n;
+            }
+        }
+        if let Some(v) = query_param(&query, "auto_located") {
+            c.auto_located = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        // 手动指定城市后不再让 IP 定位覆盖
+        if c.lat != 0.0 && c.lon != 0.0 {
+            c.auto_located = false;
+        }
+        crate::config::save_weather(&c);
+        // 天气刷新只投递后台任务、不清空现有缓存，也不会卡住 GUI 线程的
+        // /weather 请求（旧实现清空缓存后会让 GUI 同步联网 12 秒，切大小卡很卡）。
+        if c.lat != 0.0 || c.lon != 0.0 {
+            crate::weather::refresh();
+        }
+        // 通知浮层重载配置/尺寸/显隐（进程在则立即生效）
+        let cmd = format!("weathercfg\t{}\t{}\t{}\n", c.enabled, c.size, c.position);
+        let _ = send_qt_cmd(&cmd);
+        let json = serde_json::json!({
+            "ok": true,
+            "enabled": c.enabled,
+            "size": c.size,
+            "position": c.position,
+            "city": c.city,
+        })
+        .to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/citysearch" {
+        // 城市名搜索：?q=<城市>，返回下拉候选
+        let q = query_param(&query, "q").unwrap_or_default();
+        let list = crate::weather::search_city(&q);
+        let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/msnurl" {
+        // MSN 天气链接：?lat=&lon= 精确定位到该城市
+        let lat = query_param(&query, "lat").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let lon = query_param(&query, "lon").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let c = crate::config::load_weather();
+        let city = if c.city.is_empty() { "天气".to_string() } else { c.city.clone() };
+        let url = crate::weather::msn_url(&city, &c.admin, lat, lon);
+        let json = serde_json::json!({ "url": url }).to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/viewpick" {
+        // 两个标签各自上次「设为壁纸」的 index（-1=该标签还没设过）。
+        // 前端切标签时据此决定是否恢复壁纸：有记忆才换，没有就只切画廊。
+        let st = crate::config::load_state();
+        let json = serde_json::json!({
+            "daily": st.daily_pick,
+            "fav": st.fav_pick,
+        }).to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/dailymode" {
+        // 每日壁纸模式开关：开启=每天自动换成必应当天那张；关闭=保持当前选的每日壁纸
+        let c = crate::config::load_daily_mode();
+        let json = serde_json::json!({"enabled": c.enabled}).to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/dailymode/restore" {
+        // 切回「每日壁纸」标签：按恢复策略静默还原开关状态（不触发换当日壁纸）。
+        // 壁纸本体由前端 apply_current 用 daily_pick 那张恢复；这里只管开关。
+        // 若恢复为开启，必须把 last_date 设为今天，否则下一次 30 分钟轮询
+        // 会因 last_date != today 而把壁纸换成当日，破坏「恢复之前设定」。
+        let mut c = crate::config::load_daily_mode();
+        c.enabled = c.snapshot_enabled;
+        if c.enabled {
+            c.last_date = chrono::Local::now().format("%Y%m%d").to_string();
+        }
+        crate::config::save_daily_mode(&c);
+        let json = serde_json::json!({"ok": true, "enabled": c.enabled}).to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/dailymode/leave-fav" {
+        // 切到「我的收藏」标签：备份当前每日开关状态，再关闭（不动壁纸本体）。
+        // 备份用于切回每日标签时的「恢复策略」——恢复成离开前的开关状态。
+        crate::config::backup_daily_enabled();
+        let mut c = crate::config::load_daily_mode();
+        c.enabled = false;
+        crate::config::save_daily_mode(&c);
+        let json = serde_json::json!({"ok": true, "enabled": false}).to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/dailymode/set" {
+        let mut c = crate::config::load_daily_mode();
+        if let Some(v) = query_param(&query, "enabled") {
+            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            // 功能设置里手动切换是用户明确意图，同步更新快照：
+            // 之后切收藏再切回每日，就恢复到用户这次手动设定的状态。
+            c.snapshot_enabled = c.enabled;
+        }
+        // 用户语义（0.2.64）：开启=立即换成当日壁纸并保持每天自动换；
+        // 关闭=保持当前壁纸不动。清 last_date 让定时线程按今天重新计时。
+        c.last_date.clear();
+        crate::config::save_daily_mode(&c);
+        if c.enabled {
+            // 后台线程切换，避免阻塞画廊 UI（应用壁纸含下载，可能数秒）。
+            // apply(0) 会把 state 切回 wallpaper_mode=daily / view=all，
+            // 收藏轮播线程检测 !is_favorite_mode 后自动让位，两套逻辑不打架。
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                // 等其它壁纸操作释放 busy，避免并发设置同一张壁纸。
+                for _ in 0..25 {
+                    if !shared.is_busy() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                if !shared.begin_busy() {
+                    return;
+                }
+                let _guard = shared.busy_guard();
+                let cfg = shared.cfg.lock().map(|x| x.clone()).unwrap_or_default();
+                match crate::bing::apply(0, false, &cfg) {
+                    Ok(msg) => {
+                        let mut d = crate::config::load_daily_mode();
+                        // 期间用户可能又关掉开关，尊重最新状态。
+                        if d.enabled {
+                            d.last_date = chrono::Local::now().format("%Y%m%d").to_string();
+                            crate::config::save_daily_mode(&d);
+                        }
+                        crate::bing::notify("每日壁纸已更新", &msg);
+                    }
+                    Err(e) => crate::bing::notify("切换当日壁纸失败", &e),
+                }
+            });
+        }
+        let json = serde_json::json!({"ok": true, "enabled": c.enabled}).to_string();
         respond(
             stream,
             200,
@@ -609,12 +900,13 @@ fn toggle_favorite(shared: &Shared, idx: i32) -> (bool, bool) {
     (true, fav)
 }
 
-/// 取查询串参数（值均为简单 ASCII，无需 URL 解码）
+/// 取查询串参数。城市名等中文参数由前端 quote() 编码，必须解码后使用，
+/// 否则配置里存的是 %E4%B8%9C%E8%8E%9E 这种乱码（手动设置城市不生效的根因）。
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
         if k == key {
-            Some(v.to_string())
+            Some(url_decode(v))
         } else {
             None
         }
@@ -749,6 +1041,77 @@ mod tests {
     }
 
     #[test]
+    fn viewpick_route_returns_both_picks() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || handle(&mut server, &shared()));
+        client
+            .write_all(b"GET /viewpick HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        worker.join().unwrap();
+        assert!(resp.contains("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"daily\""), "缺少每日标签记忆字段");
+        assert!(resp.contains("\"fav\""), "缺少收藏标签记忆字段");
+    }
+
+    #[test]
+    fn daily_restore_strategy_routes_present() {
+        // 切标签恢复策略的后端链路必须存在：
+        // leave-fav 备份开关再关、restore 静默还原并设 last_date、set 手动改同步快照。
+        let src = include_str!("gallery.rs");
+        assert!(src.contains("path == \"/dailymode/leave-fav\""),
+                "缺少切收藏备份关开关路由");
+        assert!(src.contains("path == \"/dailymode/restore\""),
+                "缺少切回每日恢复开关路由");
+        let restore = &src[src.find("path == \"/dailymode/restore\"").unwrap()
+            ..src.find("path == \"/dailymode/leave-fav\"").unwrap()];
+        assert!(restore.contains("c.enabled = c.snapshot_enabled"),
+                "restore 应按快照恢复开关");
+        assert!(restore.contains("c.last_date = chrono::Local::now().format"),
+                "恢复为开时必须设今天，避免轮询立刻换成当日");
+        let set = &src[src.find("path == \"/dailymode/set\"").unwrap()..];
+        assert!(set.contains("c.snapshot_enabled = c.enabled"),
+                "手动开关应同步快照");
+    }
+
+    #[test]
+    fn daily_manual_off_keeps_current_wallpaper() {
+        // 场景：每日壁纸状态下，在功能设置手动关闭每日开关 → 不再自动换，
+        // 且保持当前壁纸不动（不触发 apply(0)，壁纸由谁设的就停在谁那张）。
+        let src = include_str!("gallery.rs");
+        let set = &src[src.find("path == \"/dailymode/set\"").unwrap()
+            ..src.find("path == \"/favicon.ico\"").unwrap()];
+        // 换壁纸的 apply(0) 必须只在 enabled 为真时执行；关闭分支不得换壁纸。
+        let apply_pos = set.find("crate::bing::apply(0, false").unwrap();
+        let enabled_guard = set.find("if c.enabled {").unwrap();
+        assert!(apply_pos > enabled_guard,
+                "手动开启才 apply(0) 换当日壁纸，关闭分支不得切换壁纸");
+        // 手动关闭同步快照为 false，保证之后切收藏/切回每日仍保持关闭，
+        // 不会被「恢复策略」误重新打开。
+        assert!(set.contains("c.snapshot_enabled = c.enabled"),
+                "手动关闭须同步快照为 false");
+        // 定时轮播线程必须尊重 enabled：关闭后停止自动换壁纸。
+        let tray = include_str!("tray.rs");
+        assert!(tray.contains("if !daily.enabled {"),
+                "每日轮播须在关闭后跳过，不再自动换壁纸");
+    }
+
+    #[test]
+    fn state_view_picks_default_to_minus_one() {
+        // 老版本 state.json 没有这两个字段时，反序列化必须得到 -1（未记录），
+        // 否则默认 0 会被当成「每日标签设过 index 0」而误恢复壁纸。
+        let old = r#"{"current_index":3,"last_date":"20261201"}"#;
+        let st: crate::config::State = serde_json::from_str(old).unwrap();
+        assert_eq!(st.daily_pick, -1);
+        assert_eq!(st.fav_pick, -1);
+    }
+
+    #[test]
     fn favorite_rotation_waits_for_interval() {
         // 勾选「自动更换」只记配置 + 设计时起点，绝不立即换壁纸；
         // 轮播线程也不再有「从未切换过就立即执行」的分支。
@@ -816,11 +1179,13 @@ mod tests {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
         // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
         for marker in [
-            "WIN_W, WIN_H = 400, 527", "THUMB_COLS = 4", "THUMB_GAP = 10",
+            "WIN_W, WIN_H = 400, 497", "THUMB_COLS = 4", "THUMB_GAP = 10",
             "THUMB_ROWS = 3", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
             "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
             "class FovCheck", "class CheckIcon", "class ThumbScrollArea",
             "class AddThumbCard", "def _import_local", "class NativeFileDialog",
+            "class StoryButton", "self.photo_story.clicked.connect(self.open_story)",
+            "bool(it.get(\"s\")) and not is_local", "QFontMetricsF", "br.center()",
             "gdbus", "monitor", "selectedFiles",
             "self.win_min.clicked.connect(self.hide)",
             "def show_gallery", "def focusOutEvent", "def _check_focus",
@@ -830,9 +1195,31 @@ mod tests {
             "def _on_thumb_loaded", "self._thumb_gen", "self._thumb_inflight",
             "def toggle_fav_by_index", "def _save_fov",
             "def _days_ago_prefix", "QPushButton(\"每日壁纸\")",
+            // 桌面时间天气浮层 + 功能设置页
+            "class WeatherOverlay", "class WeatherIcon", "class WeatherDayRow",
+            "def _lunar_info", "def _wx_kind", "def _toggle_expand",
+            "def _open_tencent", "tianqi.qq.com/?province=",
+            "class SettingsToggle", "class SettingsSegment", "class CitySetting",
+            "class CityListPopup", "Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool",
+            "def paintEvent", "fillPath(path, QBrush(QColor(self._c[\"surface\"])))",
+            "max_x = min(win.right()",
+            "def _build_settings", "def _render_settings",
+            "QPushButton(\"功能设置\")", "self.tab_set", "卡片位置",
+            "bottom-right", "self.stack.insertWidget(0, self.week)",
+            // 点标签恢复各模式壁纸（0.2.65）
+            "def _switch_restore_wallpaper", "/viewpick", "self._suppress_apply",
+            "/dailymode/leave-fav", "/dailymode/restore",
         ] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少脚本标记: {}", marker);
         }
+        assert!(!QT_GALLERY_SCRIPT.contains("_open_msn("),
+                "七日行已改为跳腾讯天气，不应再保留 MSN 跳转");
+        assert!(!QT_GALLERY_SCRIPT.contains("self.list = QListWidget()"),
+                "城市搜索弹窗已改自绘圆角窗口，不应再用裸 QListWidget 弹窗");
+        assert!(!QT_GALLERY_SCRIPT.contains("setMask(QRegion"),
+                "城市搜索弹窗不应再依赖窗口遮罩裁圆角（deepin 会露方角）");
+        assert!(!QT_GALLERY_SCRIPT.contains("QPushButton(\"图片故事\")"),
+                "底部「图片故事」文字按钮应已移除");
     }
 
     #[test]

@@ -1,4 +1,6 @@
 /target/
+# build.sh 产出的二进制，属编译产物不入库（发布仓库保持纯源码）
+/lithescape
 *.deb
 *.dsc
 *.changes

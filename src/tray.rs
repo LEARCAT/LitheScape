@@ -23,6 +23,7 @@ const ID_UPDATE: i32 = 8;
 const ID_QUIT: i32 = 9;
 const ID_PREVIEW: i32 = 10; // 壁纸画廊
 const ID_FAVORITES: i32 = 11; // 壁纸收藏
+const ID_SETTINGS: i32 = 12;  // 功能设置
 
 /// 一条预览记录
 #[derive(Clone)]
@@ -107,7 +108,7 @@ impl Shared {
     }
 }
 
-fn menu_item(id: i32, label: &str, enabled: bool, toggle: Option<bool>) -> OwnedValue {
+fn menu_item(id: i32, label: &str, enabled: bool) -> OwnedValue {
     let mut props: HashMap<String, OwnedValue> = HashMap::new();
     props.insert("label".into(), Value::new(label).try_to_owned().unwrap());
     props.insert(
@@ -118,14 +119,6 @@ fn menu_item(id: i32, label: &str, enabled: bool, toggle: Option<bool>) -> Owned
         "enabled".into(),
         Value::new(enabled).try_to_owned().unwrap(),
     );
-    if let Some(t) = toggle {
-        props.insert(
-            "toggle-state".into(),
-            Value::new(if t { 1i32 } else { 0i32 })
-                .try_to_owned()
-                .unwrap(),
-        );
-    }
     Value::new((id, props, Vec::<OwnedValue>::new()))
         .try_to_owned()
         .unwrap()
@@ -136,12 +129,12 @@ fn menu_layout() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>) {
     // 用户感知就是「托盘点击没反应」。改为全部可用，由 handle_click
     // 内部提示「正在处理」，busy 也有 90 秒超时兜底。
     let children = vec![
-        menu_item(ID_NOW, "每日壁纸", true, None),
-        menu_item(ID_PREVIEW, "壁纸画廊", true, None),
-        menu_item(ID_FAVORITES, "壁纸收藏", true, None),
-        menu_item(ID_STORY, "图片故事", true, None),
-        menu_item(ID_UPDATE, "软件更新", true, None),
-        menu_item(ID_QUIT, "退出软件", true, None),
+        menu_item(ID_NOW, "每日壁纸", true),
+        menu_item(ID_PREVIEW, "壁纸画廊", true),
+        menu_item(ID_FAVORITES, "壁纸收藏", true),
+        menu_item(ID_SETTINGS, "功能设置", true),
+        menu_item(ID_UPDATE, "软件更新", true),
+        menu_item(ID_QUIT, "退出软件", true),
     ];
 
     let mut props: HashMap<String, OwnedValue> = HashMap::new();
@@ -243,10 +236,10 @@ impl SniItem {
         }
     }
 
-    /// 中键点击托盘 —— 打开图片故事（同样走主循环，避免回调内耗时）
+    /// 中键点击托盘 —— 打开功能设置（同样走主循环，避免回调内耗时）
     fn secondary_activate(&self, _x: i32, _y: i32) {
         if let Some(tx) = self.click_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(ID_STORY);
+            let _ = tx.send(ID_SETTINGS);
         }
     }
 
@@ -293,12 +286,15 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                 }
             });
         }
-        ID_PREVIEW | ID_FAVORITES => {
+        ID_PREVIEW | ID_FAVORITES | ID_SETTINGS => {
             // 「壁纸收藏」菜单固定进收藏；左键点托盘则跟随当前壁纸的设置来源——
             // 收藏里设的就进收藏，全部壁纸里设的就进全部。
             let favorites = id == ID_FAVORITES || crate::config::current_wallpaper_view_is_fav();
+            let settings = id == ID_SETTINGS;
             let state: State = load_state();
-            let label = if id == ID_FAVORITES { "壁纸收藏" } else { "壁纸画廊" };
+            let label = if settings { "功能设置" }
+                        else if id == ID_FAVORITES { "壁纸收藏" }
+                        else { "壁纸画廊" };
             let port = shared.gallery_port.lock().map(|p| *p).unwrap_or(0);
             if port == 0 {
                 bing::notify(label, "画廊服务未启动，请重启程序");
@@ -309,7 +305,7 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                 .lock()
                 .map(|p| p.clone())
                 .unwrap_or_default();
-            if items.is_empty() {
+            if items.is_empty() && !settings {
                 bing::notify(label, "壁纸列表加载中，请稍后再点一次");
             }
             // 只预热「当前要显示的那一张」大图：弹窗后画廊立刻要显示它。
@@ -321,7 +317,11 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                     let _ = crate::gallery::ensure_large(&item);
                 });
             }
-            crate::gallery::open(port, favorites, state.current_index);
+            if settings {
+                crate::gallery::open_settings(port);
+            } else {
+                crate::gallery::open(port, favorites, state.current_index);
+            }
         }
         ID_STORY => {
             let state: State = load_state();
@@ -489,7 +489,13 @@ pub fn spawn_startup_apply(shared: Shared) {
         let _guard = shared.busy_guard();
         let cfg = shared.cfg.lock().map(|c| c.clone()).unwrap_or_default();
         match bing::apply(0, false, &cfg) {
-            Ok(_) => eprintln!("[info] 启动已切换为每日壁纸"),
+            Ok(_) => {
+                // 对齐每日壁纸基准到今天，避免 periodic 线程随后再重复换一次。
+                let mut d = crate::config::load_daily_mode();
+                d.last_date = chrono::Local::now().format("%Y%m%d").to_string();
+                crate::config::save_daily_mode(&d);
+                eprintln!("[info] 启动已切换为每日壁纸");
+            }
             Err(e) => bing::notify("轻格壁纸", &format!("启动时设置壁纸失败：{e}")),
         }
     });
@@ -624,11 +630,20 @@ pub fn spawn_periodic(shared: Shared) {
             if shared.is_busy() {
                 continue;
             }
+            // 每日壁纸模式：开启=每天自动换成必应当天那张壁纸；
+            // 关闭=保持用户已选的壁纸，不自动更换（收藏壁纸走收藏轮播线程）。
+            let daily = crate::config::load_daily_mode();
+            if !daily.enabled {
+                continue;
+            }
             let state: State = load_state();
-            // 用户正在用收藏壁纸时不跟随每日更新；只有停留在"今天"
-            // 且不是收藏壁纸时，才自动跟随新的一天。
-            // 复用刚读到的 state，避免 is_favorite_mode() 内部再读一遍 state.json。
-            if state.current_index != 0 || crate::config::is_favorite_mode_from(&state) {
+            let today = chrono::Local::now().format("%Y%m%d").to_string();
+            // 一天只换一次：今天已执行过就跳过，避免 30 分钟轮询里反复换。
+            if daily.last_date == today {
+                continue;
+            }
+            // 用户正在用收藏壁纸时不参与每日更换（收藏壁纸由收藏轮播负责）。
+            if crate::config::is_favorite_mode_from(&state) {
                 continue;
             }
             if !shared.begin_busy() {
@@ -637,7 +652,13 @@ pub fn spawn_periodic(shared: Shared) {
             let _guard = shared.busy_guard();
             let cfg = shared.cfg.lock().map(|c| c.clone()).unwrap_or_default();
             match bing::apply(0, false, &cfg) {
-                Ok(msg) => bing::notify("壁纸已更新", &msg),
+                Ok(msg) => {
+                    let mut d = crate::config::load_daily_mode();
+                    d.last_date = today.clone();
+                    d.enabled = true;
+                    crate::config::save_daily_mode(&d);
+                    bing::notify("每日壁纸已更新", &msg);
+                }
                 Err(e) => bing::notify("检查更新失败", &e),
             }
         }
