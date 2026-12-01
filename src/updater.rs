@@ -104,34 +104,20 @@ struct CheckOutcome {
     remote_version: Option<String>,
 }
 
-fn check_with_status(current: &str) -> CheckOutcome {
-    let github = http_get(&github_latest(), 25).and_then(|t| {
-        let root: Value = serde_json::from_str(&t).ok()?;
-        let tag = root.get("tag_name")?.as_str()?;
-        Some(Release {
-            version: tag.trim_start_matches('v').to_string(),
-            deb_url: json_deb_url(&t),
-            notes: root
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        })
-    });
+/// 把 GitHub/Gitee 的 latest release JSON 解析为统一的 Release。
+fn parse_release(text: &str) -> Option<Release> {
+    let root: Value = serde_json::from_str(text).ok()?;
+    let tag = root.get("tag_name")?.as_str()?;
+    Some(Release {
+        version: tag.trim_start_matches('v').to_string(),
+        deb_url: json_deb_url(text),
+        notes: root.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    })
+}
 
-    let gitee = http_get(&gitee_latest(), 20).and_then(|t| {
-        let root: Value = serde_json::from_str(&t).ok()?;
-        let tag = root.get("tag_name")?.as_str()?;
-        Some(Release {
-            version: tag.trim_start_matches('v').to_string(),
-            deb_url: json_deb_url(&t),
-            notes: root
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        })
-    });
+fn check_with_status(current: &str) -> CheckOutcome {
+    let github = http_get(&github_latest(), 25).and_then(|t| parse_release(&t));
+    let gitee = http_get(&gitee_latest(), 20).and_then(|t| parse_release(&t));
 
     // 远端版本号：优先 Gitee（国内可达性好），其次 GitHub。
     let remote_version = gitee
