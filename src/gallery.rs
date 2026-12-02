@@ -505,26 +505,43 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         // 保存收藏自动更换设置。勾选/改时间都只记配置，不立即换壁纸：
         // 计时起点设为当前时刻，轮播线程按用户选定的间隔到期后才切第一张。
         let mut c = crate::config::load_fav_slideshow();
+        // 只要用户改了开关/间隔/单位，就从当前时刻重新计时。
+        // 旧实现沿用上一次切换留下的 last_switch：从「30秒」改成「10分钟」
+        // 后，第一次到期是「上次切换 + 10分钟」而非「选择时刻 + 10分钟」，
+        // 可能刚选完没多久就换，和下拉显示的间隔对不上。
+        let mut schedule_changed = false;
         if let Some(v) = query_param(&query, "enabled") {
-            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            let next = v == "1" || v.eq_ignore_ascii_case("true");
+            if c.enabled != next {
+                schedule_changed = true;
+            }
+            c.enabled = next;
         }
         if let Some(v) = query_param(&query, "interval") {
             if let Ok(n) = v.parse::<u64>() {
-                c.interval = n;
+                if c.interval != n {
+                    c.interval = n;
+                    schedule_changed = true;
+                }
             }
         }
         if let Some(v) = query_param(&query, "unit") {
             if matches!(v.as_str(), "sec" | "min" | "hour" | "day" | "login" | "wake") {
-                if c.unit != v && (v == "login" || v == "wake") {
-                    // 登录/唤醒模式只在程序启动时切一次，清掉旧时间戳保证下次启动生效。
-                    c.last_switch.clear();
-                    c.last_enddate.clear();
+                if c.unit != v {
+                    let clear_enddate = v == "login" || v == "wake";
+                    c.unit = v;
+                    schedule_changed = true;
+                    if clear_enddate {
+                        // 登录/唤醒模式只在程序启动时切一次，清掉旧壁纸基准。
+                        c.last_enddate.clear();
+                    }
                 }
-                c.unit = v;
             }
         }
-        // 首次开启时补上计时起点，避免轮播线程把「从未切换过」当成立即到期。
-        if c.enabled && c.last_switch.is_empty() {
+        // 首次开启 / 改了间隔或单位都重置计时起点：
+        // 轮播线程只按「now - last_switch >= 间隔」判断，重置后下一张严格
+        // 在用户选定时长到期时才切，不允许沿用旧基准提前触发。
+        if c.enabled && (schedule_changed || c.last_switch.is_empty()) {
             c.last_switch = chrono::Local::now().timestamp().to_string();
         }
         crate::config::save_fav_slideshow(&c);
@@ -1186,6 +1203,10 @@ mod tests {
                 "勾选时不应立即切换壁纸");
         assert!(route.contains("last_switch.is_empty()"),
                 "首次开启应补计时起点");
+        assert!(route.contains("schedule_changed"),
+                "改开关/间隔/单位须标记为新计时周期");
+        assert!(route.contains("if c.enabled && (schedule_changed || c.last_switch.is_empty())"),
+                "改间隔/单位后应重置 last_switch，从选择时刻重新计时");
 
         let tray = include_str!("tray.rs");
         let loop_start = tray.find("pub fn spawn_favorite_rotation").unwrap();
@@ -1264,6 +1285,13 @@ mod tests {
             "def _open_tencent", "tianqi.qq.com/?province=",
             "class SettingsToggle", "class SettingsSegment", "class CitySetting",
             "class CityListPopup", "Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool",
+            // 时间下拉复用城市弹窗的自绘圆角（deepin 原生 Qt.Popup 会出方角），
+            // 且 82px 宽度保证「30分钟」在收起态与展开列表都完整显示。
+            "class RoundedCombo(QComboBox)", "self._popup = CityListPopup(c)",
+            // 0.2.73 时间下拉崩溃：RoundedCombo 展开时调用 setCurrentRow，
+            // CityListPopup 必须代理到内部 QListWidget，否则一点下拉就退出。
+            "self.setCurrentRow = self.inner.setCurrentRow",
+            "self.fovpreset.setFixedSize(82, 28)",
             "def paintEvent", "fillPath(path, QBrush(QColor(self._c[\"surface\"])))",
             "max_x = min(win.right()",
             "def _build_settings", "def _render_settings",
