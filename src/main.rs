@@ -1,4 +1,4 @@
-//! LitheScape 轻格壁纸 —— deepin V25 系统托盘程序（Rust / zbus SNI）
+//! LitheScape 轻格壁纸 —— deepin V25 桌面壁纸与天气应用（Rust / zbus SNI）
 
 mod bing;
 mod config;
