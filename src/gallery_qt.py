@@ -1734,6 +1734,9 @@ class CityListPopup(QWidget):
         self.addItem = self.inner.addItem
         self.clear = self.inner.clear
         self.currentRow = self.inner.currentRow
+        # 时间下拉展开时要按当前选项高亮列表行；此前漏代理 setCurrentRow，
+        # 一点「30分钟」就抛 AttributeError，Qt 进程随之退出（表现为软件重启）。
+        self.setCurrentRow = self.inner.setCurrentRow
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -1755,6 +1758,77 @@ class CityListPopup(QWidget):
             "QListWidget#citylist::item:hover { background:%s; }" %
             (c["text"], c["btn"]))
         self.update()
+
+
+class RoundedCombo(QComboBox):
+    """时间下拉：复用 CityListPopup 自绘圆角弹层替代 QComboBox 原生 Qt.Popup 下拉。
+
+    deepin/KWin 给原生 Qt.Popup 下拉画方角白块，QSS 的 border-radius 盖不住
+    （与城市搜索弹窗此前遇到的问题一致）。显示框仍走 QSS、对外保持 QComboBox
+    接口不变，只把「展开选项」换成自绘圆角的 CityListPopup。
+    """
+
+    def __init__(self, c, parent=None):
+        super().__init__(parent)
+        self._c = c
+        self._popup = CityListPopup(c)
+        self._popup.itemClicked.connect(self._on_pick)
+
+    def _on_pick(self, item):
+        self._popup.hide()
+        idx = self._popup.inner.row(item)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._toggle_popup()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def _toggle_popup(self):
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        # 主题可能已切换，弹层取当前窗口色板刷新，避免沿用构造时的旧色。
+        c = getattr(self.window(), "c", self._c)
+        self._popup.setColors(c)
+        self._popup.clear()
+        for i in range(self.count()):
+            self._popup.addItem(QListWidgetItem(self.itemText(i)))
+        self._popup.setCurrentRow(self.currentIndex())
+        # 9 个预设必须一次显示完整：写死 26px/行在 deepin 下会被 QSS padding
+        # 撑高，底部「30分钟/1小时」被滚动区截断。按真实 sizeHint 算总高，
+        # 并关闭滚动条，避免出现上一条截图中「30分…」的观感。
+        self._popup.inner.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        row_h = max([self._popup.inner.sizeHintForRow(i) for i in range(self.count())] + [0])
+        if row_h < 20:
+            row_h = 26
+        self._popup.setFixedSize(max(self.width(), 96), row_h * self.count() + 10)
+        pos = self.mapToGlobal(QPoint(0, self.height() + 3))
+        win = self.window().frameGeometry()
+        screen = QApplication.desktop().availableGeometry(self)
+        margin = 6
+        min_x = max(win.left(), screen.left()) + margin
+        max_x = min(win.right(), screen.right()) - self._popup.width() - margin
+        x = max(min_x, min(pos.x(), max_x)) if max_x >= min_x else pos.x()
+        y = pos.y()
+        # 下方空间不够则向上弹，与城市弹窗策略一致。
+        if y + self._popup.height() > screen.bottom() - margin:
+            y = self.mapToGlobal(QPoint(0, 0)).y() - self._popup.height() - 3
+        self._popup.move(x, max(screen.top() + margin, y))
+        self._popup.raise_()
+        self._popup.show()
+
+    def hideEvent(self, e):
+        # 取消勾选 / 切标签时显示框隐藏，弹层跟着收起，避免悬浮残留。
+        self._popup.hide()
+        super().hideEvent(e)
+
+    def setColors(self, c):
+        self._c = c
+        self._popup.setColors(c)
 
 
 class CitySetting(QWidget):
@@ -2034,7 +2108,9 @@ class Gallery(QWidget):
         self.tab_set.clicked.connect(lambda: self.switch_view("settings"))
         tabs = QHBoxLayout()
         tabs.setContentsMargins(0, 0, 0, 0)
-        tabs.setSpacing(5)
+        # 间距 5→3：腾出 8px 给右侧时间下拉，从 64px 加宽到 82px，
+        # 让「10分钟/15分钟/30分钟」在收起态与展开列表都完整显示（实测 82px 起不截字）。
+        tabs.setSpacing(3)
         tabs.addWidget(self.tab_all)
         tabs.addWidget(self.tab_fav)
         tabs.addWidget(self.tab_set)
@@ -2059,17 +2135,19 @@ class Gallery(QWidget):
         self.fov_wrap.setFixedHeight(28)
         hl = QHBoxLayout(self.fov_wrap)
         hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(5)
+        hl.setSpacing(3)  # 与 tab 行一致，间距收窄腾给时间下拉加宽
         self.fov_check = FovCheck("自动更换", self.c, self.fov_wrap)
         self.fov_check.setObjectName("fovcheck")
-        # 收窄到 62px：三个 tab 按钮 + stretch + 自动更换(62) + 下拉(64) 必须
-        # 塞进 380px 可用宽；原 70+70 会把下拉框右边缘挤出窗口边界。
+        # 收窄到 62px：三个 tab 按钮 + stretch + 自动更换(62) + 下拉(82) 必须
+        # 塞进 380px 可用宽；间距已由 5 收到 3 腾出 8px，刚好放得下 82px 下拉。
         self.fov_check.setFixedWidth(62)
-        self.fovpreset = QComboBox()
+        self.fovpreset = RoundedCombo(self.c)
         self.fovpreset.setObjectName("fovpreset")
         for text, interval, unit in FOV_PRESETS:
             self.fovpreset.addItem(text, (interval, unit))
-        self.fovpreset.setFixedSize(64, 28)
+        # 82px：实测「30分钟」在 12px 字体下 sizeHint 需 82px，64px 会把
+        # 收起态与展开列表截成「3…钟」（用户截图反馈）。
+        self.fovpreset.setFixedSize(82, 28)
         self.fovpreset.hide()  # 默认未勾选，时间框隐藏
         self._apply_fov_visibility(False)
         self.fov_check.toggled.connect(self._save_fov)
@@ -2191,6 +2269,8 @@ class Gallery(QWidget):
         self.win_close.set_colors(c)
         if hasattr(self, "fov_check"):
             self.fov_check.set_colors(c)
+        if hasattr(self, "fovpreset"):
+            self.fovpreset.setColors(c)  # 时间下拉自绘弹层随主题换色
         # 图片上的日期与壁纸名称：与右下角收藏心形同色（纯白），不加背景。
         # 注意：样式必须挂在父容器 stage 上。此前挂在 photo_date 上，
         # 而 photo_name 是它的兄弟节点、不在其子树内，Qt 选择器匹配不到，
@@ -3193,6 +3273,26 @@ class Gallery(QWidget):
         # 桌面视觉不变；同时避免下次切到别张时被误判成「刚应用过」。
         QTimer.singleShot(0, self.apply_current)
 
+    def _own_popup_active(self, aw=None):
+        """时间/城市弹层是独立 Qt.Tool 顶层窗口，需视为主窗口的一部分。
+
+        点开后 activeWindow 会变成弹层、鼠标也落在主窗口之外；旧逻辑据此
+        判定「主窗口失焦」并 hide()，表现为一点时间下拉软件就消失。
+        """
+        cursor = QCursor.pos()
+        for p in (getattr(getattr(self, "fovpreset", None), "_popup", None),
+                  getattr(getattr(self, "set_city", None), "list", None)):
+            if p is None or not p.isVisible():
+                continue
+            if aw is not None and (aw is p or p.isAncestorOf(aw)):
+                return True
+            try:
+                if p.rect().adjusted(-6, -6, 6, 6).contains(p.mapFromGlobal(cursor)):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _is_active(self):
         # 鼠标停在画廊窗口内 = 用户正在操作：绝不判定为失焦。
         # activateWindow() 对 Qt.Tool 窗口不总生效，仅靠 activeWindow 会在
@@ -3204,8 +3304,11 @@ class Gallery(QWidget):
         except Exception:
             pass
         aw = QApplication.activeWindow()
+        if self._own_popup_active(aw):
+            return True
         if aw is not None:
-            return aw is self or self.isAncestorOf(aw)
+            if aw is self or self.isAncestorOf(aw):
+                return True
         try:
             out = subprocess.check_output(["xdotool", "getactivewindow"], timeout=0.3)
             return int(out.decode().strip()) == self.win_id
