@@ -57,19 +57,19 @@ sudo apt install python3 python3-pyqt5 xdotool
 
 **壁纸画廊 — 每日壁纸**（大图预览 + 三行缩略图，日期在左下、收藏心形在右下）：
 
-![壁纸画廊 - 每日壁纸](screenshots/gallery-daily.jpg)
+![壁纸画廊 - 每日壁纸](screenshots/gallery-daily.png)
 
 **壁纸画廊 — 我的收藏与自动更换**（收藏壁纸轮播，可勾选自动更换并选择间隔）：
 
-![壁纸画廊 - 我的收藏与自动更换](screenshots/gallery-favorites.jpg)
+![壁纸画廊 - 我的收藏与自动更换](screenshots/gallery-favorites.png)
 
 **桌面天气浮层 — 紧凑模式**（时间、农历、腾讯天气实况与七日预报入口）：
 
-![桌面天气浮层 - 紧凑模式](screenshots/weather-compact.jpg)
+![桌面天气浮层 - 紧凑模式](screenshots/weather-compact.png)
 
 **桌面天气浮层 — 七日预报**（展开当前城市的七日天气）：
 
-![桌面天气浮层 - 七日预报](screenshots/weather-forecast.jpg)
+![桌面天气浮层 - 七日预报](screenshots/weather-forecast.png)
 
 ## 安装
 
