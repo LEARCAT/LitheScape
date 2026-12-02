@@ -362,7 +362,12 @@ class ThumbLoadTask(QRunnable):
         except Exception:
             pass
         try:
-            data = http_get("/img/%d.jpg" % self.idx, timeout=15)
+            # 缩略图先走 640x360 小图接口：下载量从 ~330KB 降到 ~40KB，
+            # 解码也快得多。失败时回退 /img（可能是刚补下载的大图），避免空白。
+            try:
+                data = http_get("/thumb/%d.jpg" % self.idx, timeout=15)
+            except Exception:
+                data = http_get("/img/%d.jpg" % self.idx, timeout=15)
             img = QImage()
             if not img.loadFromData(data):
                 self.signals.loaded.emit(self.key, self.gen, empty)
