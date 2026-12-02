@@ -91,10 +91,29 @@ fn gallery_path(meta: &crate::config::MetaInfo) -> PathBuf {
     cache_dir().join(format!("gallery_{}_1920x1080.jpg", date))
 }
 
+/// 缩略图小图缓存路径（640x360，与大图分开存，避免缩略图请求触发 1920x1080 下载）
+fn thumb_path(meta: &crate::config::MetaInfo) -> PathBuf {
+    let date = if meta.enddate.is_empty() {
+        "daily"
+    } else {
+        &meta.enddate
+    };
+    cache_dir().join(format!("gallery_{}_640x360.jpg", date))
+}
+
 /// 从大图直链提取 id，拼出 1920x1080 画廊图
 fn gallery_url(image_url: &str) -> String {
     if let Some(pos) = image_url.rfind('_') {
         format!("{}_1920x1080.jpg", &image_url[..pos])
+    } else {
+        image_url.to_string()
+    }
+}
+
+/// 从大图直链提取 id，拼出 640x360 缩略图（必应标准尺寸，实测约 40KB）
+fn thumb_url(image_url: &str) -> String {
+    if let Some(pos) = image_url.rfind('_') {
+        format!("{}_640x360.jpg", &image_url[..pos])
     } else {
         image_url.to_string()
     }
@@ -107,6 +126,16 @@ pub fn ensure_large(item: &PreviewItem) -> Result<PathBuf, String> {
         return Ok(dest);
     }
     bing::download_image_min(&gallery_url(&item.image_url), &dest, 20_000)?;
+    Ok(dest)
+}
+
+/// 确保缩略图小图已下载（640x360）；失败时由 /thumb 接口回退到大图。
+pub fn ensure_thumb(item: &PreviewItem) -> Result<PathBuf, String> {
+    let dest = thumb_path(&item.meta);
+    if dest.exists() {
+        return Ok(dest);
+    }
+    bing::download_image_min(&thumb_url(&item.image_url), &dest, 6_000)?;
     Ok(dest)
 }
 
@@ -379,7 +408,41 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             let file = if item.image_url.starts_with("file://") {
                 PathBuf::from(item.image_url.trim_start_matches("file://"))
             } else {
-                gallery_path(&item.meta)
+                let p = gallery_path(&item.meta);
+                // 原图缓存缺失时按需补下载：此前 /img 只读本地缓存，没点开过的
+                // 归档壁纸一律 404，缩略图/大图永久灰色。这里同步下载后再读，
+                // 下载失败仍落到下面的 404，前端保留重试。
+                if !p.exists() {
+                    let _ = ensure_large(item);
+                }
+                p
+            };
+            if let Ok(bytes) = std::fs::read(&file) {
+                respond(stream, 200, "image/jpeg", &bytes);
+                return;
+            }
+        }
+        respond(stream, 404, "image/jpeg", b"");
+    } else if let Some(rest) = path.strip_prefix("/thumb/") {
+        // /thumb/<index>.jpg —— 缩略图走 640x360 小图，避免为每格下 1920x1080 原图。
+        let idx: i32 = rest.trim_end_matches(".jpg").parse().unwrap_or(0);
+        let previews = current_items(shared);
+        if let Some(item) = previews.iter().find(|p| p.index == idx) {
+            let file = if item.image_url.starts_with("file://") {
+                PathBuf::from(item.image_url.trim_start_matches("file://"))
+            } else {
+                let p = thumb_path(&item.meta);
+                if !p.exists() {
+                    // 小图下载失败时回退到大图：宁可多传点字节，也不让缩略图永久空白。
+                    if ensure_thumb(item).is_err() {
+                        let _ = ensure_large(item);
+                        gallery_path(&item.meta)
+                    } else {
+                        p
+                    }
+                } else {
+                    p
+                }
             };
             if let Ok(bytes) = std::fs::read(&file) {
                 respond(stream, 200, "image/jpeg", &bytes);
@@ -1274,6 +1337,32 @@ mod tests {
         let qt = include_str!("gallery_qt.py");
         assert!(qt.contains("not x.get(\"d\", \"\").startswith(\"local_\")"),
                 "每日壁纸视图须排除本地导入图");
+    }
+
+    #[test]
+    fn missing_wallpaper_is_downloaded_on_demand() {
+        // /img 只读本地缓存会让未点开的归档壁纸永久 404（缩略图灰色），
+        // 必须在文件缺失时补下载；/thumb 走 640x360 小图，失败回退大图。
+        let route = include_str!("gallery.rs");
+        let img_start = route.find("if let Some(rest) = path.strip_prefix(\"/img/\")").unwrap();
+        let thumb_start = route.find("} else if let Some(rest) = path.strip_prefix(\"/thumb/\")").unwrap();
+        let set_start = route.find("} else if let Some(rest) = path.strip_prefix(\"/set/\")").unwrap();
+        let img_route = &route[img_start..thumb_start];
+        let thumb_route = &route[thumb_start..set_start];
+        assert!(img_route.contains("if !p.exists()") && img_route.contains("ensure_large(item)"),
+                "/img 须在缓存缺失时按需补下载大图");
+        assert!(thumb_route.contains("ensure_thumb(item)"),
+                "/thumb 须走缩略图小图接口");
+        assert!(thumb_route.contains("ensure_large(item)"),
+                "/thumb 小图下载失败须回退大图");
+        assert!(route.contains("fn thumb_path(") && route.contains("_640x360.jpg"),
+                "缩略图小图须用独立缓存路径");
+
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("\"/thumb/%d.jpg\""),
+                "前端缩略图须走 /thumb 小图接口");
+        assert!(qt.contains("\"/img/%d.jpg\""),
+                "前端大图仍走 /img，失败回退须保留");
     }
 
     #[test]
