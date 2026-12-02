@@ -53,6 +53,24 @@ sudo apt install python3 python3-pyqt5 xdotool
 
 > 开机自启：请在启动器里右键「轻格壁纸」图标设置，程序不再接管，避免与系统设置冲突。
 
+## 界面预览
+
+**壁纸画廊 — 每日壁纸**（大图预览 + 三行缩略图，日期在左下、收藏心形在右下）：
+
+![壁纸画廊 - 每日壁纸](screenshots/gallery-daily.jpg)
+
+**壁纸画廊 — 我的收藏与自动更换**（收藏壁纸轮播，可勾选自动更换并选择间隔）：
+
+![壁纸画廊 - 我的收藏与自动更换](screenshots/gallery-favorites.jpg)
+
+**桌面天气浮层 — 紧凑模式**（时间、农历、腾讯天气实况与七日预报入口）：
+
+![桌面天气浮层 - 紧凑模式](screenshots/weather-compact.jpg)
+
+**桌面天气浮层 — 七日预报**（展开当前城市的七日天气）：
+
+![桌面天气浮层 - 七日预报](screenshots/weather-forecast.jpg)
+
 ## 安装
 
 图形方式：双击 `lithescape_0.2.73_amd64.deb`，用系统安装器安装。
