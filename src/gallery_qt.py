@@ -2344,7 +2344,7 @@ class Gallery(QWidget):
         self.tab_all.setChecked(self.view == "all")
         self.tab_fav.setChecked(self.view == "fav")
         if hasattr(self, "set_daily"):
-            for w in (self.set_daily, self.set_weather):
+            for w in (self.set_daily, self.set_pause, self.set_weather):
                 w.apply_colors(c)
             self.set_size.apply_colors(c)
             self.set_pos.apply_colors(c)
@@ -2454,9 +2454,16 @@ class Gallery(QWidget):
             wx = http_json("/weathercfg") or {}
         except Exception:
             wx = {}
+        try:
+            sp = http_json("/smartpause") or {}
+        except Exception:
+            sp = {}
         self.set_daily = SettingsToggle(
             "每日壁纸", "每天自动换成必应当天壁纸", daily.get("enabled", True), c)
         self.set_daily.toggled.connect(self._on_daily_toggle)
+        self.set_pause = SettingsToggle(
+            "智能暂停", "窗口最大化时暂停壁纸轮换", sp.get("enabled", False), c)
+        self.set_pause.toggled.connect(self._on_smart_pause_toggle)
         self.set_weather = SettingsToggle(
             "桌面天气", "桌面壁纸显示时间及天气", wx.get("enabled", True), c)
         self.set_weather.toggled.connect(self._on_weather_toggle)
@@ -2470,7 +2477,8 @@ class Gallery(QWidget):
         self.set_pos.changed.connect(self._on_pos_change)
         self.set_city = CitySetting(wx.get("city", ""), c)
         self.set_city.picked.connect(self._on_city_picked)
-        for w in (self.set_daily, self.set_weather, self.set_size, self.set_pos, self.set_city):
+        for w in (self.set_daily, self.set_pause,
+                  self.set_weather, self.set_size, self.set_pos, self.set_city):
             self.settings_layout.addWidget(w)
         self.settings_layout.addStretch(1)
 
@@ -2481,6 +2489,13 @@ class Gallery(QWidget):
             pass
         # 开启会立即切当日壁纸（后台线程），关闭只保持当前壁纸不动。
         self.toast("正在切换到当日壁纸" if on else "每日壁纸已关闭，保持当前壁纸")
+
+    def _on_smart_pause_toggle(self, on):
+        try:
+            http_json("/smartpause/set?enabled=%d" % (1 if on else 0))
+        except Exception:
+            pass
+        self.toast("智能暂停已开启" if on else "智能暂停已关闭")
 
     def _on_weather_toggle(self, on):
         try:
@@ -2559,6 +2574,8 @@ class Gallery(QWidget):
             self.set_city.set_city(wx.get("city", ""))
             daily = http_json("/dailymode") or {}
             self.set_daily.set_on(daily.get("enabled", True))
+            sp = http_json("/smartpause") or {}
+            self.set_pause.set_on(sp.get("enabled", False))
         except Exception:
             pass
 
