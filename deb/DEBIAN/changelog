@@ -1,3 +1,11 @@
+lithescape (0.2.74) unstable; urgency=medium
+
+  * 新增「智能暂停」开关（功能设置页，默认关闭）：开启后检测到窗口最大化
+    （全屏同样视为最大化）时暂停壁纸自动轮换，窗口恢复普通状态后自动继续；
+    暂停期间不会打断游戏/视频/办公，恢复后也不会立刻连切壁纸。
+
+ -- 轻格壁纸 <lithescape@local>  Thu, 03 Dec 2026 09:32:00 +0800
+
 lithescape (0.2.73) unstable; urgency=medium
 
   * 修复「自动更换」时间下拉在 deepin 上显示不全：「10分钟/15分钟/30分钟」
