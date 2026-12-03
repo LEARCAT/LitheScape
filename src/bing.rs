@@ -450,8 +450,11 @@ pub fn apply_from_preview(
     state.current_index = index;
     state.last_date = meta.enddate.clone();
     state.last_title = meta.title.clone();
-    // 从画廊选中的壁纸属于用户选定，不再被每日壁纸自动覆盖
-    state.wallpaper_mode = "favorite".into();
+    // 壁纸来源跟着标签走：在「我的收藏」(fav) 选的归收藏模式，由收藏轮播接管；
+    // 在「每日壁纸」(all) 选的归每日模式，收藏自动切换必须让位，
+    // 改由每日壁纸规则决定（每日开关开=按日更换，关=保持当前不换）。
+    // 收藏轮播自身切换走 apply_favorite → view=fav，仍是 favorite 模式。
+    state.wallpaper_mode = if view == "fav" { "favorite" } else { "daily" }.into();
     // 记住是在哪个视图设的，托盘左键据此打开对应视图
     state.wallpaper_view = view.into();
     // 记住该视图上次设的壁纸，供点标签时恢复各自模式的壁纸（重启后仍保留）。
@@ -719,5 +722,24 @@ mod tests {
         let main_src = include_str!("main.rs");
         assert!(main_src.contains("bing::sync_rotation_baseline(&config::load_state().last_date)"),
                 "启动时须按当前实际壁纸对齐轮播基准");
+    }
+
+    #[test]
+    fn gallery_pick_wallpaper_mode_follows_view() {
+        // 回归：用户开着收藏自动切换时选了「每日壁纸」，收藏轮播必须让位，
+        // 由每日规则接管。壁纸来源必须跟着画廊标签走：
+        //   view=fav → favorite（收藏轮播接管）
+        //   view=all → daily（收藏轮播停止，走每日规则）
+        let src = include_str!("bing.rs");
+        let preview_body = &src[src.find("pub fn apply_from_preview(").unwrap()
+            ..src.find("/// 应用一张收藏壁纸").unwrap()];
+        assert!(
+            preview_body.contains("if view == \"fav\" { \"favorite\" } else { \"daily\" }"),
+            "画廊选图的壁纸来源须按标签设置：fav→favorite, all→daily"
+        );
+        // 收藏轮播自身切换必须仍显式传 fav，避免被误判为 daily 而停用自己。
+        let fav_apply = &src[src.find("pub fn apply_favorite(").unwrap()..];
+        assert!(fav_apply.contains("apply_from_preview(&item.meta, &item.image_url, index, \"fav\")"),
+                "收藏轮播切换须以 fav 来源应用壁纸");
     }
 }
