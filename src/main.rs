@@ -3,6 +3,7 @@
 mod bing;
 mod config;
 mod gallery;
+mod smart_pause;
 mod tray;
 mod updater;
 mod weather;
@@ -324,6 +325,8 @@ async fn main() -> zbus::Result<()> {
     tray::spawn_startup_apply(shared.clone());
     tray::spawn_periodic(shared.clone());
     tray::spawn_favorite_rotation(shared.clone());
+    // 智能暂停：窗口最大化时暂停轮换，常驻检测。
+    crate::smart_pause::spawn_smart_pause();
     // 「登录时」：只在软件启动后切一次收藏壁纸。
     tray::spawn_login_favorite_apply();
 
