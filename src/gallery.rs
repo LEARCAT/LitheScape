@@ -673,6 +673,42 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "application/json; charset=utf-8",
             json.as_bytes(),
         );
+    } else if path == "/smartpause" {
+        // 智能暂停配置与当前状态（功能设置页开关读取）
+        let c = crate::config::load_smart_pause();
+        let json = serde_json::json!({
+            "enabled": c.enabled,
+            "paused": crate::smart_pause::is_paused(),
+        })
+        .to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
+    } else if path == "/smartpause/set" {
+        // 智能暂停开关
+        let mut c = crate::config::load_smart_pause();
+        if let Some(v) = query_param(&query, "enabled") {
+            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        crate::config::save_smart_pause(&c);
+        if !c.enabled {
+            crate::smart_pause::clear_pause();
+        }
+        let json = serde_json::json!({
+            "ok": true,
+            "enabled": c.enabled,
+            "paused": crate::smart_pause::is_paused(),
+        })
+        .to_string();
+        respond(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            json.as_bytes(),
+        );
     } else if path == "/citysearch" {
         // 城市名搜索：?q=<城市>，返回下拉候选
         let q = query_param(&query, "q").unwrap_or_default();
@@ -1300,6 +1336,9 @@ mod tests {
             // 点标签恢复各模式壁纸（0.2.65）
             "def _switch_restore_wallpaper", "/viewpick", "self._suppress_apply",
             "/dailymode/leave-fav", "/dailymode/restore",
+            // 智能暂停：功能设置页开关，窗口最大化时暂停轮换
+            "self.set_pause", "智能暂停", "/smartpause/set?enabled=%d",
+            "窗口最大化时暂停壁纸轮换",
         ] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少脚本标记: {}", marker);
         }
@@ -1311,6 +1350,24 @@ mod tests {
                 "城市搜索弹窗不应再依赖窗口遮罩裁圆角（deepin 会露方角）");
         assert!(!QT_GALLERY_SCRIPT.contains("QPushButton(\"图片故事\")"),
                 "底部「图片故事」文字按钮应已移除");
+    }
+
+    #[test]
+    fn smart_pause_is_wired_end_to_end() {
+        // 后端路由 + 常驻检测线程 + 两处轮播检查 + 前端开关，缺一不可。
+        let route = include_str!("gallery.rs");
+        assert!(route.contains("path == \"/smartpause\""));
+        assert!(route.contains("path == \"/smartpause/set\""));
+        assert!(route.contains("crate::smart_pause::clear_pause()"));
+        let main = include_str!("main.rs");
+        assert!(main.contains("spawn_smart_pause()"));
+        let tray = include_str!("tray.rs");
+        assert_eq!(tray.matches("crate::smart_pause::is_paused()").count(), 2,
+                   "收藏轮播与每日壁纸定时切换都要检查智能暂停");
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("/smartpause"));
+        assert!(qt.contains("窗口最大化时暂停壁纸轮换"));
+        assert!(!qt.contains("blacklist"), "智能暂停不应带进程名单等非相关设置");
     }
 
     #[test]
