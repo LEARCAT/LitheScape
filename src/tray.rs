@@ -553,6 +553,10 @@ pub fn spawn_favorite_rotation(shared: Shared) {
         if !fav_cfg.enabled {
             continue;
         }
+        // 智能暂停：窗口最大化时不轮换，避免打断游戏或视频。
+        if crate::smart_pause::is_paused() {
+            continue;
+        }
         // 登录时/唤醒时不是计时轮播：只在启动或对应事件触发时切一次。
         // 绝不能用 u64::MAX 当间隔——转成 i64 会变成 -1，导致每 5 秒都判为到期。
         if !fav_slideshow_timed(&fav_cfg) {
@@ -628,6 +632,10 @@ pub fn spawn_periodic(shared: Shared) {
                 waited += step;
             }
             if shared.is_busy() {
+                continue;
+            }
+            // 智能暂停同样作用于每日壁纸的定时切换。
+            if crate::smart_pause::is_paused() {
                 continue;
             }
             // 每日壁纸模式：开启=每天自动换成必应当天那张壁纸；
