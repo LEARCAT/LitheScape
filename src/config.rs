@@ -342,6 +342,31 @@ pub fn fav_slideshow_secs(cfg: &FavSlideshow) -> u64 {
     n.saturating_mul(unit).clamp(min_secs, 365 * 86400)
 }
 
+/// 智能暂停：活动窗口最大化时暂停壁纸轮换，避免打断游戏/视频。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartPause {
+    pub enabled: bool,
+}
+
+impl Default for SmartPause {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
+pub fn smart_pause_path() -> PathBuf {
+    home_dir().join(".local/state/lithescape/smart-pause.json")
+}
+
+pub fn load_smart_pause() -> SmartPause {
+    load_json(&smart_pause_path())
+}
+
+pub fn save_smart_pause(cfg: &SmartPause) {
+    save_json(&smart_pause_path(), cfg);
+}
+
 /// 切换收藏状态，返回切换后是否已收藏
 pub fn toggle_favorite(item: HistoryItem) -> bool {
     let mut all = load_favorites();
