@@ -508,6 +508,12 @@ pub fn spawn_login_favorite_apply() {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let cfg = load_fav_slideshow();
         if cfg.enabled && cfg.unit == "login" {
+            // 当前用的是每日壁纸时，收藏轮播（含登录时的一次性切换）必须让位，
+            // 否则启动就用收藏壁纸覆盖用户刚选的每日壁纸。
+            if !is_favorite_mode() {
+                eprintln!("[info] 当前为每日壁纸，登录时不切换收藏壁纸");
+                return;
+            }
             start_favorite_rotation();
             eprintln!("[info] 登录时模式：启动已切换一次收藏壁纸");
         }
