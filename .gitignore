@@ -10,6 +10,8 @@ deb*build*/
 .build-tmp*/
 # 打包暂存里的二进制（package.sh 每次 cp 进去，属构建产物不入库）
 deb/usr/bin/
+# 打包暂存里的字体副本（源文件在 src/fonts/，这里由 package.sh 复制）
+deb/usr/share/fonts/
 __pycache__/
 *.pyc
 *.pyo

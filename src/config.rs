@@ -186,6 +186,18 @@ pub struct WeatherConfig {
     pub lon: f64,
     /// 是否由 IP 自动定位得到（手动选择后置 false，不再被自动覆盖）
     pub auto_located: bool,
+    /// 时间字体 key（默认/数码字体/...，空串按默认处理）
+    pub time_font: String,
+    /// 每款字体单独记忆的字号倍率（百分比 80~120），key 为字体 key
+    #[serde(default)]
+    pub time_font_scale: std::collections::HashMap<String, i32>,
+    /// 每款字体单独记忆的垂直位置偏移（像素 -15~15），key 为字体 key
+    #[serde(default)]
+    pub time_font_offset: std::collections::HashMap<String, i32>,
+    /// 是否在天气卡片显示日期/农历
+    pub show_date: bool,
+    /// 是否在天气卡片显示天气图标/温度/温度范围
+    pub show_weather: bool,
 }
 
 impl Default for WeatherConfig {
@@ -199,6 +211,11 @@ impl Default for WeatherConfig {
             lat: 0.0,
             lon: 0.0,
             auto_located: true,
+            time_font: String::new(),
+            time_font_scale: std::collections::HashMap::new(),
+            time_font_offset: std::collections::HashMap::new(),
+            show_date: true,
+            show_weather: true,
         }
     }
 }

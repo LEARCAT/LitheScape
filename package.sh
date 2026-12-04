@@ -48,6 +48,15 @@ echo "==> 打包版本: $VERSION"
 cp "$BINARY" deb/usr/bin/lithescape
 chmod 755 deb/usr/bin/lithescape
 
+# 时间字体资源（0.2.76）：随包安装到系统字体目录，Qt 启动时 addApplicationFont 注册。
+# 字体源文件在 src/fonts/，deb 目录里的副本是打包暂存，不入库。
+if [ -d "$SRC_ROOT/src/fonts" ]; then
+    mkdir -p deb/usr/share/fonts/truetype/lithescape
+    cp "$SRC_ROOT"/src/fonts/*.ttf deb/usr/share/fonts/truetype/lithescape/
+    chmod 755 deb/usr/share/fonts/truetype/lithescape
+    chmod 644 deb/usr/share/fonts/truetype/lithescape/*.ttf
+fi
+
 # 同步 control 的版本号（保留其余字段不变）
 sed -i "s/^Version:.*/Version: $VERSION/" deb/DEBIAN/control
 
