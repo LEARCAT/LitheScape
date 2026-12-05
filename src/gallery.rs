@@ -1674,8 +1674,10 @@ mod tests {
                 "经典风格时间必须放在占位 widget 里，避免撑大布局");
         assert!(qt.contains("self.lbl_time.setParent(self.left)"),
                 "经典时间 label 必须绝对定位，不参与布局");
-        assert!(qt.contains("self.lbl_time.setGeometry(0, off + ink_y, self.lbl_time.width(), time_h)"),
-                "时间上下偏移只能通过绝对定位平移 label 本身，并叠加墨迹中心补偿");
+        assert!(qt.contains("self.lbl_time.setGeometry(tx, off + ink_y, self.lbl_time.width(), time_h)"),
+                "时间偏移须叠加墨迹中心补偿，天气隐藏时 tx 让时间贴右列保持右边距");
+        assert!(qt.contains("tx = 0 if show_weather else max(0, self.left.width() - self.lbl_time.width())"),
+                "关闭天气后时间必须贴左列右缘，否则不同字体屏幕右边距会乱跳");
         assert!(qt.contains("time_h 是日期/农历/天气列的布局基准"),
                 "墨迹补偿绝不能改 time_h，否则日期/农历/天气整列会被推走");
         assert!(qt.contains("ink_y = int(round(-time_ink_bias(self.lbl_time.font())))"),
