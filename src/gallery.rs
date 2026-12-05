@@ -608,6 +608,8 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "time_font_offset": c.time_font_offset,
             "show_date": c.show_date,
             "show_weather": c.show_weather,
+            "style": c.style,
+            "styles": c.styles,
         })
         .to_string();
         respond(
@@ -619,6 +621,16 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
     } else if path == "/weathercfg/set" {
         // 保存天气浮层配置。enabled/size/city/admin/lat/lon 均可单独更新。
         let mut c = crate::config::load_weather();
+        // 卡片风格切换：先把当前 7 项存进旧风格快照，再把新风格应用到顶层。
+        // 城市/定位/总开关全局共享，不受风格切换影响。
+        if let Some(v) = query_param(&query, "style") {
+            if crate::config::WEATHER_STYLES.iter().any(|(k, _)| *k == v) && v != c.style {
+                let old = c.style.clone();
+                c.styles.insert(old, c.snapshot_style());
+                c.apply_style(&v);
+                c.style = v;
+            }
+        }
         if let Some(v) = query_param(&query, "enabled") {
             c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
         }
@@ -688,6 +700,9 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         if c.lat != 0.0 && c.lon != 0.0 {
             c.auto_located = false;
         }
+        // 7 项样式字段的任何改动都同步写回当前风格快照，这样切换风格后
+        // 各自的设置能保留。enabled/city/lat/lon 是全局字段，不进快照。
+        c.styles.insert(c.style.clone(), c.snapshot_style());
         crate::config::save_weather(&c);
         // 天气刷新只投递后台任务、不清空现有缓存，也不会卡住 GUI 线程的
         // /weather 请求（旧实现清空缓存后会让 GUI 同步联网 12 秒，切大小卡很卡）。
@@ -708,6 +723,8 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "time_font_offset": c.time_font_offset,
             "show_date": c.show_date,
             "show_weather": c.show_weather,
+            "style": c.style,
+            "styles": c.styles,
         })
         .to_string();
         respond(
@@ -1484,6 +1501,150 @@ mod tests {
         assert!(qt.contains("def apply_content_flags(self, show_date=None, show_weather=None):"));
         assert!(qt.contains("self.weather.apply_content_flags(show_date=on)"));
         assert!(qt.contains("self.weather.apply_content_flags(show_weather=on)"));
+    }
+
+    #[test]
+    fn weather_card_styles_are_wired_end_to_end() {
+        // 数据结构：两种风格常量 + 快照/应用方法 + 顶层 style 字段。
+        let cfg = include_str!("config.rs");
+        assert!(cfg.contains("pub struct WeatherStyleCfg"));
+        assert!(cfg.contains("pub style: String"));
+        assert!(cfg.contains("pub styles: std::collections::HashMap<String, WeatherStyleCfg>"));
+        assert!(cfg.contains("WEATHER_STYLES"));
+        for key in ["classic", "minimal"] {
+            assert!(cfg.contains(&format!("(\"{}\",", key)));
+        }
+        // glass/temp 已下线，不能出现在可选风格目录里。
+        assert!(!cfg.contains("(\"glass\","));
+        assert!(!cfg.contains("(\"temp\","));
+        assert!(cfg.contains("pub fn snapshot_style(&self)"));
+        assert!(cfg.contains("pub fn apply_style(&mut self, key: &str)"));
+        // 路由：GET 返回 style/styles，SET 支持切换并同步快照。
+        let route = include_str!("gallery.rs");
+        assert!(route.contains("query_param(&query, \"style\")"));
+        assert!(route.contains("\"style\": c.style"));
+        assert!(route.contains("\"styles\": c.styles"));
+        assert!(route.contains("c.snapshot_style()"));
+        // Qt：两种风格参数表 + 风格控件 + 设置面板改名 + 切换回调。
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("_STYLE_METRICS"));
+        for key in ["classic", "minimal"] {
+            assert!(qt.contains(&format!("\"{}\":", key)));
+        }
+        assert!(!qt.contains("\"glass\""));
+        assert!(!qt.contains("\"temp\": \""));
+        assert!(qt.contains("\"卡片风格\""));
+        assert!(qt.contains("\"卡片大小\""));
+        assert!(qt.contains("\"时钟天气\""));
+        assert!(qt.contains("def _on_style_change(self, val):"));
+        assert!(qt.contains("def _stage_style(self, met):"));
+        assert!(qt.contains("http_json(\"/weathercfg/set?style=\" + val)"));
+        // 按示意图排版：极致简约竖线分隔横排，无底色。
+        assert!(!qt.contains("self.temp_panel"));
+        assert!(qt.contains("self.min_panel"));
+        assert!(qt.contains("self.m3_sep"));
+        assert!(qt.contains("self._apply_alt_geometry(small)"));
+        // 经典风格必须零回归：中性倍率 + 独立面板显隐。
+        assert!(qt.contains("\"classic\": dict(time=1.0, temp=1.0, icon=1.0, lunar=True, range=True"));
+        assert!(qt.contains("panel=\"top\""));
+    }
+
+    #[test]
+    fn style_switch_does_not_break_size_sync() {
+        // 回归测试：切风格时 _sync_style_controls 曾把 'classic' 强转 int
+        // 抛 ValueError，打断 set_size/reload_cfg，出现「面板大图、浮层小图」。
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("if isinstance(val, str):"),
+                "SettingsComboRow.set_value 必须先按字符串 itemData 匹配");
+        assert!(qt.contains("_write_exception(\"_sync_style_controls\")"),
+                "单个控件同步异常不能打断后续 reload_cfg");
+        // reload_cfg 短路分支也要同步 size/position 实例字段。
+        assert!(qt.contains("self.size_mode = cfg.get(\"size\", \"big\")"),
+                "短路分支前必须同步 size_mode");
+        // 下拉选中项白字看不清：自绘弹层必须显式定义选中态。
+        assert!(qt.contains("QListWidget#citylist::item:selected"),
+                "城市/风格弹层必须设置 ::item:selected 配色");
+    }
+
+    #[test]
+    fn minimal_style_time_font_controls_are_supported() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("def _alt_time_font(self, label, px, scale=100, offset=0):"),
+                "极致简约时间字体必须接受字号倍率与位置偏移");
+        assert!(qt.contains("time_px = self._alt_time_font(self.m3_time, base_time_px, scale, offset)"),
+                "极致简约几何必须把倍率/偏移应用到时间");
+        assert!(qt.contains("self.m3_time.setGeometry(0, offset, tw, th)"),
+                "位置偏移必须用绝对定位平移时间，不能用 padding 撑大布局");
+        assert!(!qt.contains("font_supported = style != \"minimal\""),
+                "极致简约不能再隐藏字体三项设置");
+        assert!(qt.contains("MINI_SMALL_SCALE = 230.0 / 320.0"),
+                "极致简约小图必须与大图共用单一等比缩放系数");
+        assert!(qt.contains("k = self.MINI_SMALL_SCALE if small else 1.0"),
+                "大小图尺寸必须由同一系数推导");
+        assert!(qt.contains("base_time_px = px(80)"),
+                "时间基准必须参与等比缩放");
+        assert!(qt.contains("temp_px = px(34)") && qt.contains("date_px = px(21)"),
+                "温度/日期字号必须参与等比缩放");
+        assert!(qt.contains("icon_sz = px(38)") && qt.contains("base_sep_h = px(68)"),
+                "天气图标/竖线必须参与等比缩放");
+        assert!(qt.contains("gap = px(14)") && qt.contains("self.m3_top.layout().setSpacing(px(4))"),
+                "横排间距也必须等比缩放");
+        assert!(!qt.contains("45 if small else 80"),
+                "不能再给小图单独写死时间字号");
+        assert!(qt.matches("self.min_panel.layout().activate()").count() >= 2,
+                "占位块尺寸变化后必须再次激活布局，避免极端字号/偏移裁切时间");
+    }
+
+    #[test]
+    fn minimal_hides_and_ignores_content_toggles() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("show_weather = True"),
+                "极致简约必须固定显示天气，不受 show_weather 开关影响");
+        assert!(qt.contains("self.m3_sep.setVisible(True)") &&
+                qt.contains("self.m3_right.setVisible(True)"),
+                "极致简约天气侧不能因开关被隐藏");
+        assert!(qt.contains("base_top_h = px(116)"),
+                "极致简约不能再按 show_weather=false 收紧高度");
+        assert!(qt.contains("if style == \"minimal\":") &&
+                qt.contains("self.set_show_date.setVisible(False)") &&
+                qt.contains("self.set_show_weather.setVisible(False)"),
+                "极致简约下两个内容开关必须隐藏");
+    }
+
+    #[test]
+    fn weather_click_routes_by_style_and_size() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("def _weather_clicked(self):"),
+                "天气点击必须走统一分流入口");
+        assert!(qt.contains("if self._style_key() == \"classic\" and self.size_mode == \"big\":"),
+                "只有浮光掠影大图保持点击天气展开七天");
+        assert!(qt.contains("self._toggle_expand()"),
+                "浮光掠影大图原有展开行为必须保留");
+        assert!(qt.contains("self._open_tencent()"),
+                "其余情况点击天气应打开腾讯天气");
+        assert!(qt.matches("w.mouseReleaseEvent = lambda e: self._weather_clicked()").count() >= 2,
+                "经典天气列与极致简约天气侧都必须绑定新分流入口");
+        assert!(qt.contains("self.m3_icon, self.m3_temp, self.m3_date, self.m3_right"),
+                "极致简约天气侧（图标/温度/日期范围）必须可点击跳腾讯天气");
+        assert!(qt.contains("for w in (self.icon_cell, self.lbl_temp, self.lbl_range):"),
+                "浮光掠影天气列仍保留原有点击区域");
+    }
+
+    #[test]
+    fn time_offset_does_not_move_other_labels() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("self.time_holder = QWidget()"),
+                "经典风格时间必须放在占位 widget 里，避免撑大布局");
+        assert!(qt.contains("self.lbl_time.setParent(self.left)"),
+                "经典时间 label 必须绝对定位，不参与布局");
+        assert!(qt.contains("self.lbl_time.setGeometry(0, off, self.time_holder.width(), time_h)"),
+                "时间上下偏移只能通过绝对定位平移 label 本身");
+        assert!(!qt.contains("time_h += abs(getattr(self, \"_time_offset\", 0))"),
+                "时间框高度不能再计入偏移，否则日期/天气整列会被推走");
+        assert!(qt.contains("self.m3_time.setParent(self.m3_time_holder)"),
+                "极致简约时间也必须绝对定位");
+        assert!(qt.contains("self.m3_time.setGeometry(0, offset, tw, th)"),
+                "极致简约时间偏移必须相对 holder 定位");
     }
 
     #[test]
