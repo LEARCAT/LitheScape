@@ -17,6 +17,7 @@ import json
 import os
 import socket
 import time
+import math
 import traceback
 import functools
 from collections import namedtuple
@@ -210,6 +211,64 @@ def _qt_weight(weight):
     if w >= 200:
         return 20
     return 50
+
+
+def _widest_time_width(font):
+    """HH:MM 在给定字体下可能占用的最大像素宽度。
+
+    时间字体里 1 常远窄于 0（Orbitron 80px：11:11≈142px、00:00≈284px），
+    若按当前时间文本测占位宽度，字号会定在 11:11 的窄尺寸上，等时间跳到
+    10:08 就显示不全。这里取 0~9 中最宽的数字构造上界，保证任意时刻都放得下；
+    宽度固定后，其它文字也不会随数字变化左右抖动。
+    """
+    try:
+        fm = QFontMetricsF(font)
+        digit = max(fm.width(str(d)) for d in range(10))
+        return digit * 4 + fm.width(':')
+    except Exception:
+        return float(max(16, font.pixelSize())) * 3.2
+
+
+def _fit_time_width(font):
+    """时间数字间距微调：以 88:88 为宽度标准，温和收紧过松的字距。
+
+    用户以 88:88 为视觉标准：holder 宽度按它定，右侧距离保持稳定。
+    部分字体（老计算器/霓虹管）字形本身字距偏松，这里做小幅负字距收紧；
+    幅度限制在 -3px 以内，避免 Audiowide 这类 0 比 8 宽很多的字体挤成一团。
+
+    返回 (最终字体, 用于占位的 88:88 宽度)。
+    """
+    try:
+        fm = QFontMetricsF(font)
+        w88 = fm.width("88:88")
+        per_char = fm.width("8")
+        # 目标：5 个字符的总字距收紧约 8px（每字符间隔约 -2px），封顶 -3px。
+        tighten = -min(3.0, max(0.0, (per_char - 8.0) * 0.08))
+        if tighten < -0.2:
+            font.setLetterSpacing(QFont.AbsoluteSpacing, tighten)
+            fm = QFontMetricsF(font)
+            w88 = fm.width("88:88")
+        return font, w88
+    except Exception:
+        return font, float(max(16, font.pixelSize())) * 2.6
+
+
+def time_ink_bias(font):
+    """数字墨迹中心相对 QLabel 行框中心的垂直偏移（正数=墨迹偏下）。
+
+    QLabel 的 AlignVCenter 居中「行框」(ascent+descent)，而数字墨迹
+    (capHeight)在行框中并不居中：ascent/descent 不对称的字体默认就
+    偏高/偏低。两种卡片风格都按本函数反向补偿时间 label 的 y，
+    新增字体只要注册到 TIME_FONTS 即自动适用，无需为该字体手调位置。
+    """
+    try:
+        fm = QFontMetricsF(font)
+        cap = float(fm.capHeight())
+        if cap <= 1:
+            cap = float(fm.ascent()) * 0.72
+        return (float(fm.ascent()) - float(fm.descent())) / 2.0 - cap / 2.0
+    except Exception:
+        return 0.0
 
 
 def register_time_fonts():
@@ -1177,7 +1236,9 @@ class WeatherOverlay(QWidget):
         mp.setSpacing(0)
         mp.setAlignment(Qt.AlignVCenter)
         self.m3_time = QLabel("--:--")
-        self.m3_time.setAlignment(Qt.AlignVCenter)
+        # 水平左对齐：holder 按最宽数字定宽后，时间从 holder 左边缘起画，
+        # 右边缘恒在 holder 右端（= 竖线左侧固定间距），不会居中导致短文本贴竖线。
+        self.m3_time.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         # 同经典浮字：时间 label 绝对定位，布局里只留占位 widget，
         # 上下位置只平移时间本身，竖线与天气块不跟着动。
         self.m3_time_holder = QWidget()
@@ -1205,7 +1266,9 @@ class WeatherOverlay(QWidget):
         self.m3_date.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         mr.addWidget(self.m3_top, 0, Qt.AlignLeft)
         mr.addWidget(self.m3_date, 0, Qt.AlignLeft)
-        mp.addStretch(1)
+        # 布局：holder(时间) | gap | 竖线 | gap | 天气。
+        # 不加大范围 stretch：竖线/天气靠卡片右边缘固定，时间宽度变化时
+        # 只把 holder 向左撑开卡片，右侧三块位置不动。
         mp.addWidget(self.m3_time_holder, 0, Qt.AlignVCenter)
         # 横排间距用显式 spacer，便于按大/小图比例同步缩放（不能写死 14px）。
         self.m3_gap_a = QSpacerItem(14, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
@@ -1214,7 +1277,6 @@ class WeatherOverlay(QWidget):
         mp.addWidget(self.m3_sep, 0, Qt.AlignVCenter)
         mp.addItem(self.m3_gap_b)
         mp.addWidget(self.m3_right, 0, Qt.AlignVCenter)
-        mp.addStretch(1)
         # 极致简约天气侧（图标/温度/日期范围）点击统一跳腾讯天气；
         # 时间侧不响应点击。浮光掠影大图仍保持点击天气展开七天的原行为。
         for w in (self.m3_top, self.m3_icon, self.m3_temp, self.m3_date, self.m3_right):
@@ -1422,8 +1484,12 @@ class WeatherOverlay(QWidget):
         self.m3_date.setText(("%s · %s" % (dtxt, rng)) if rng else dtxt)
 
     def _alt_time_font(self, label, px, scale=100, offset=0):
-        """极致简约时间字体：字体族跟随用户选择，字号=风格基准×倍率，
-        上下位置用 QSS padding 推文字（与浮光掠影同一套语义）。返回最终字号。
+        """极致简约时间字体：以 88:88 为宽度标准统一各字体的视觉宽度。
+
+        旧实现用固定字号，各字体的 88:88 实际宽度从 150px 到 287px 不等，
+        卡片宽度固定 ⇒ 时间到竖线的空白在 52~155px 之间乱跳（细体字尤其空）。
+        这里按「88:88 统一到 px(230)」双向调整字号：窄体字放大、宽体字缩小，
+        用户字号倍率 scale 在此基准之上继续生效（80/100/120% 仍可辨）。
         """
         cfg = self.cfg or {}
         key = cfg.get("time_font", "") or "default"
@@ -1431,8 +1497,18 @@ class WeatherOverlay(QWidget):
         try:
             meta = time_font_meta(key)
             f = QFont(meta.family)
-            f.setPixelSize(final)
+            # 基准字号（不含用户倍率）下测 88:88，算一次缩放比后固定：
+            # 避免用最终字号量完又回缩、把 scale 抵消掉。
+            f.setPixelSize(px)
             f.setWeight(_qt_weight(meta.weight))
+            # 不用 letterSpacing 收紧字距：_white() 重设 QSS 会冲掉字距，
+            # 测量字体与实际绘制字体不一致，短文本墨迹右移贴到竖线。
+            # 宽窄差异已由按 88:88 反向缩放字号消化。
+            w88 = QFontMetricsF(f).width("88:88")
+            target = px * (230.0 / 80.0)
+            ratio = target / w88 if w88 > 1 else 1.0
+            final = max(16, int(round(px * scale / 100.0 * ratio)))
+            f.setPixelSize(final)
             label.setFont(f)
         except Exception:
             _write_exception("_alt_time_font: %s" % key)
@@ -1487,8 +1563,28 @@ class WeatherOverlay(QWidget):
         self.m3_gap_a.changeSize(gap, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
         self.m3_gap_b.changeSize(gap, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
         self.m3_top.layout().setSpacing(px(4))
-        # 横排宽度：大图 460，小图按同一系数缩小；字号变大时同步加宽。
-        base_w = px(460) + max(0, time_px - base_time_px)
+        # 时间占位按当前文本实际宽度定宽：时间紧贴竖线（固定间距），
+        # 字符变宽时卡片左边缘向左扩展、右侧竖线/天气位置不动。
+        # 分钟跳变时 _tick 会重算几何，宽度随时更新。
+        tw = max(1, int(round(QFontMetricsF(self.m3_time.font()).width(self.m3_time.text()))))
+        self._m3_time_w = tw
+        # 时间 label 高度按字体实际行框(ascent+descent)定，旧的 time_px+16
+        # 对大字体的行框（系统默认 92px 字号行框 134px）偏小，QLabel 居中时
+        # 墨迹会顶出 label。钳制在面板可用高度内，卡片尺寸与竖线位置保持不变。
+        fm_time = QFontMetricsF(self.m3_time.font())
+        line_h = int(math.ceil(fm_time.height()))
+        th = max(1, min(max(time_px + px(16), line_h), top_h - px(8)))
+        # 墨迹中心补偿：把偏差反向补到 label 的 y，使所有字体（含以后新增的）
+        # 数字墨迹中心都落在 holder 中心（= 竖线/天气块中心）。算法集中在
+        # time_ink_bias()，新字体注册到 TIME_FONTS 即自动适用。
+        self._m3_ink_bias = time_ink_bias(self.m3_time.font())
+        self.m3_time_holder.setFixedSize(tw, th)
+        self.min_panel.layout().activate()
+        # 卡片宽度动态：竖线右侧（天气）尺寸与到屏幕右边缘距离都固定，
+        # 时间变宽时只把卡片左边缘往左推，时间到竖线的间距始终为 gap。
+        right_w = int(math.ceil(self.m3_right.sizeHint().width()))
+        need_w = tw + gap * 2 + 1 + right_w + m[0] + m[2]
+        base_w = int(math.ceil(need_w))
         h = m[1] + top_h + m[3]
         self.setFixedSize(base_w, h)
         # 与 classic 一致：上/右墨迹到屏幕边缘固定，右下角时卡片贴底。
@@ -1503,16 +1599,16 @@ class WeatherOverlay(QWidget):
         self.move(x, y)
         # 时间 label 绝对定位到占位 widget 的位置 + 偏移：占位参与布局，
         # 所以竖线/天气块位置固定；时间可正负移动且不被布局 clamp。
-        self.min_panel.layout().activate()
-        tw = max(1, self.m3_time.sizeHint().width())
-        th = time_px + px(16)
-        self.m3_time_holder.setFixedSize(tw, th)
         # 占位块尺寸变化后必须再激活一次布局：否则横排仍用旧几何，
         # 大字号/大偏移时时间 label 会被裁在窗口外。
         self.min_panel.layout().activate()
-        # 相对 holder 定位：x 恒为 0，y 叠加偏移；holder 本身参与布局，
-        # 所以竖线/天气块位置固定，时间可正负移动且不被布局 clamp。
-        self.m3_time.setGeometry(0, offset, tw, th)
+        # label 与 holder 同宽（holder 已按最宽数字定宽），x 恒为 0：
+        # 时间右边缘到竖线恒为 gap；时间变宽时卡片左边缘左移，右侧三块不动。
+        self.m3_time.setFixedWidth(tw)
+        # 相对 holder 定位：x 恒为 0，y 叠加用户偏移并抵消字体墨迹偏差；
+        # holder 本身参与布局，所以竖线/天气块位置固定，时间可正负移动且不被布局 clamp。
+        ink_y = int(round(-getattr(self, "_m3_ink_bias", 0.0)))
+        self.m3_time.setGeometry(0, offset + ink_y, tw, th)
 
     def _reassert_below(self):
         """show() 后重发 EWMH BELOW：KWin 重新 map 会丢置底状态。"""
@@ -1549,12 +1645,15 @@ class WeatherOverlay(QWidget):
             # 最终都是同一个字号，用户设置字号看起来毫无反应。
             ratio = 1.0
             try:
+                # 以 88:88 为视觉标准定字号；0 比 8 宽的字体不靠压字号解决，
+                # 而由 _fit_time_width 收紧字间距，避免这类字体被压得过小。
                 w_ref = QFontMetricsF(f).width("88:88")
                 if w_ref > limit_ref:
                     ratio = limit_ref / w_ref
             except Exception:
                 pass
             f.setPixelSize(max(16, int(round(base_ref * scale / 100.0 * ratio))))
+            f, _ = _fit_time_width(f)
             self.lbl_time.setFont(f)
             # Qt 在 setStyleSheet 后会缓存字体：label.font().pixelSize() 一直是
             # 首次设进去的值（实测三档字号下始终返回 51px），不能拿它算框高。
@@ -1655,7 +1754,12 @@ class WeatherOverlay(QWidget):
         self.right.setFixedHeight(top_h)
         # 占位必须继承时间文字宽度：否则空 widget 的 sizeHint 宽度为 0，
         # left 列被日期文字撑窄，时间 label 跟着变窄，11:04 会被裁成 11。
-        self.time_holder.setFixedSize(max(1, self.lbl_time.sizeHint().width()), time_h)
+        self.time_holder.setFixedSize(
+            max(1, int(round(QFontMetricsF(self.lbl_time.font()).width("88:88")))), time_h)
+        # holder 按 88:88 定宽稳定右侧距离；label 自身按最宽数字定宽，
+        # 00:00 比 88:88 宽时仍完整绘制，不因 holder 窄被裁。
+        self.lbl_time.setFixedWidth(max(self.time_holder.width(),
+                                        int(round(_widest_time_width(self.lbl_time.font())))))
         self.lbl_time.setFixedHeight(time_h)
         # 时间/日期间距用 spacer 撑开（QLabel 的 margin-top 在垂直布局里被吃掉）
         self.date_spacer.setFixedHeight(gap)
@@ -1709,7 +1813,10 @@ class WeatherOverlay(QWidget):
         # 高度 = 上边距 + 实际内容高度 + 下边距。隐藏内容后卡片会收紧，
         # 但上/右距离仍由下面的固定 margin 保证；放大字号时同样自动撑高。
         h = m[1] + top_h + m[3]
-        w = base_w
+        # 宽度兜底：时间占位已按 0~9 最宽数字定宽，极端字号（如 120% 宽体字）
+        # 下可能超过基准卡片宽度，此时自动加宽，避免天气列被挤出/时间被遮挡。
+        need_w = self.time_holder.width() + self.right.sizeHint().width() + m[0] + m[2]
+        w = max(base_w, int(math.ceil(need_w)))
         if self.expanded and not small:
             h += self.row_h * len(getattr(self, "_rows", [])) + 6
         self.setFixedSize(w, h)
@@ -1737,7 +1844,11 @@ class WeatherOverlay(QWidget):
         # 时间上下位置：时间 label 是 left 的绝对定位子控件，不参与布局，
         # 所以正负偏移都能生效且日期/农历/天气列保持原位（负坐标不被布局 clamp）。
         off = getattr(self, "_time_offset", 0) or 0
-        self.lbl_time.setGeometry(0, off, self.time_holder.width(), time_h)
+        # 墨迹中心补偿：只平移时间 label 的 y。time_h 是日期/农历/天气列的布局基准，
+        # 布局基准，绝不能动，否则整列会被一起推走（与极致简约原则一致）。
+        # 算法集中在 time_ink_bias()，新字体注册到 TIME_FONTS 即自动适用。
+        ink_y = int(round(-time_ink_bias(self.lbl_time.font())))
+        self.lbl_time.setGeometry(0, off + ink_y, self.lbl_time.width(), time_h)
 
     def _tick(self):
         from datetime import datetime
@@ -1769,6 +1880,16 @@ class WeatherOverlay(QWidget):
         self.lbl_lunar.setText("农历" + lunar if lunar else "")
         # 两种新风格用独立面板，需同步时间与日期文本。
         self._sync_alt_panels()
+        # 极致简约：时间占位按当前文本宽度贴竖线，分钟变化时字宽可能不同
+        # （如 11:11→10:08），仅当宽度确实变化才重算，避免无谓闪烁。
+        if self._style_key() == "minimal" and self.isVisible():
+            try:
+                w_need = int(round(QFontMetricsF(self.m3_time.font()).width(
+                    self.m3_time.text())))
+                if w_need != getattr(self, "_m3_time_w", None):
+                    self._apply_geometry()
+            except Exception:
+                pass
         # 每 10 分钟刷新一次天气数据
         t = time.time()
         if not hasattr(self, "_last_wx") or t - self._last_wx > 600:
