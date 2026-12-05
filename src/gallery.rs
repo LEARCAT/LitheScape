@@ -603,6 +603,11 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "lat": c.lat,
             "lon": c.lon,
             "auto_located": c.auto_located,
+            "time_font": c.time_font,
+            "time_font_scale": c.time_font_scale,
+            "time_font_offset": c.time_font_offset,
+            "show_date": c.show_date,
+            "show_weather": c.show_weather,
         })
         .to_string();
         respond(
@@ -627,6 +632,12 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                 c.position = v;
             }
         }
+        if let Some(v) = query_param(&query, "show_date") {
+            c.show_date = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = query_param(&query, "show_weather") {
+            c.show_weather = v == "1" || v.eq_ignore_ascii_case("true");
+        }
         if let Some(v) = query_param(&query, "city") {
             c.city = v;
         }
@@ -645,6 +656,33 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         }
         if let Some(v) = query_param(&query, "auto_located") {
             c.auto_located = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        // 只接受内置字体 key，避免把任意字符串写进配置影响 Qt 渲染。
+        const FONT_KEYS: &[&str] = &[
+            "default", "led", "orbitron", "sharetech", "oxanium", "audiowide",
+            "rajdhani", "grotesk", "wallpoet", "monoton",
+            "tektur", "chakrapetch", "quantico", "aldrich", "electrolize",
+            "blackops", "russo", "keania", "dseg7", "sairastencil", "fugaz",
+        ];
+        if let Some(v) = query_param(&query, "time_font") {
+            if FONT_KEYS.contains(&v.as_str()) {
+                c.time_font = v;
+            }
+        }
+        // 按字体单独记忆字号/位置：fontkey 指定字体，fontscale/fontoffset 写对应值。
+        if let (Some(key), Some(v)) = (query_param(&query, "fontkey"), query_param(&query, "fontscale")) {
+            if FONT_KEYS.contains(&key.as_str()) {
+                if let Ok(n) = v.parse::<i32>() {
+                    c.time_font_scale.insert(key, n.clamp(80, 120));
+                }
+            }
+        }
+        if let (Some(key), Some(v)) = (query_param(&query, "fontkey"), query_param(&query, "fontoffset")) {
+            if FONT_KEYS.contains(&key.as_str()) {
+                if let Ok(n) = v.parse::<i32>() {
+                    c.time_font_offset.insert(key, n.clamp(-15, 15));
+                }
+            }
         }
         // 手动指定城市后不再让 IP 定位覆盖
         if c.lat != 0.0 && c.lon != 0.0 {
@@ -665,6 +703,11 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "size": c.size,
             "position": c.position,
             "city": c.city,
+            "time_font": c.time_font,
+            "time_font_scale": c.time_font_scale,
+            "time_font_offset": c.time_font_offset,
+            "show_date": c.show_date,
+            "show_weather": c.show_weather,
         })
         .to_string();
         respond(
@@ -1339,6 +1382,10 @@ mod tests {
             // 智能暂停：功能设置页开关，窗口最大化时暂停轮换
             "self.set_pause", "智能暂停", "/smartpause/set?enabled=%d",
             "窗口最大化时暂停壁纸轮换",
+            // 时间字体（0.2.76）：功能设置页下拉 + 浮层动态字号 + 内置字体注册
+            "class SettingsFontRow", "self.set_time_font", "def _apply_time_font",
+            "time_font_meta", "register_time_fonts", "/weathercfg/set?time_font=",
+            "QFontDatabase.addApplicationFont",
         ] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少脚本标记: {}", marker);
         }
@@ -1350,6 +1397,267 @@ mod tests {
                 "城市搜索弹窗不应再依赖窗口遮罩裁圆角（deepin 会露方角）");
         assert!(!QT_GALLERY_SCRIPT.contains("QPushButton(\"图片故事\")"),
                 "底部「图片故事」文字按钮应已移除");
+    }
+
+    #[test]
+    fn time_font_is_wired_end_to_end() {
+        // 配置字段 + 路由白名单 + 字体文件 + Qt 渲染，缺一不可。
+        let cfg = include_str!("config.rs");
+        assert!(cfg.contains("pub time_font: String"));
+        let route = include_str!("gallery.rs");
+        assert!(route.contains("query_param(&query, \"time_font\")"));
+        assert!(route.contains("\"time_font\": c.time_font"));
+        for key in ["default", "led", "orbitron", "sharetech", "oxanium", "audiowide",
+                    "rajdhani", "grotesk", "wallpoet", "monoton",
+                    "tektur", "chakrapetch", "quantico", "aldrich", "electrolize",
+                    "blackops", "russo", "keania", "dseg7", "sairastencil", "fugaz"] {
+            let needle = format!("\"{}\"", key);
+            assert!(route.contains(needle.as_str()), "字体 key 未纳入白名单: {}", key);
+        }
+        // 20 款随包字体必须存在（系统默认不打包）
+        assert!(std::path::Path::new("src/fonts").exists(), "字体目录缺失");
+        for f in ["LED.ttf", "Orbitron.ttf", "ShareTechMono.ttf", "Oxanium.ttf",
+                  "Audiowide.ttf", "RajdhaniLight.ttf", "SpaceGrotesk.ttf",
+                  "Wallpoet.ttf", "Monoton.ttf", "Tektur.ttf", "ChakraPetch.ttf",
+                  "Quantico.ttf", "Aldrich.ttf", "Electrolize.ttf", "BlackOpsOne.ttf",
+                  "RussoOne.ttf", "KeaniaOne.ttf", "DSEG7Classic.ttf",
+                  "SairaStencilOne.ttf", "FugazOne.ttf"] {
+            let p = format!("src/fonts/{}", f);
+            assert!(std::path::Path::new(&p).exists(), "缺少字体文件: {}", p);
+        }
+        // package.sh 必须把字体装进 deb
+        assert!(include_str!("../package.sh").contains("src/fonts")
+                && include_str!("../package.sh").contains("usr/share/fonts/truetype/lithescape"));
+    }
+
+    #[test]
+    fn time_font_scale_offset_are_per_font() {
+        // 配置字段（按字体 map）+ 路由写入 + Qt 三处消费，缺一不可。
+        let cfg = include_str!("config.rs");
+        assert!(cfg.contains("pub time_font_scale: std::collections::HashMap<String, i32>"));
+        assert!(cfg.contains("pub time_font_offset: std::collections::HashMap<String, i32>"));
+        let route = include_str!("gallery.rs");
+        assert!(route.contains("\"time_font_scale\": c.time_font_scale"));
+        assert!(route.contains("\"time_font_offset\": c.time_font_offset"));
+        assert!(route.contains("query_param(&query, \"fontscale\")"));
+        assert!(route.contains("query_param(&query, \"fontoffset\")"));
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("self.set_font_scale = SettingsComboRow"));
+        assert!(qt.contains("self.set_font_pos = SettingsComboRow"));
+        assert!(qt.contains("_on_font_scale_change"));
+        assert!(qt.contains("_on_font_pos_change"));
+        // 字体元数据用具名字段访问，杜绝按位置解包错位导致 Qt 脚本崩溃
+        assert!(qt.contains("TimeFont = namedtuple(\"TimeFont\", \"key label family weight bundled\")"));
+        assert_eq!(qt.matches("TimeFont(\"").count(), 21, "时间字体清单应为 21 款");
+        assert!(qt.contains("font = time_font_meta(key)"));
+        assert!(qt.contains("family, weight = font.family, font.weight"));
+        assert!(qt.contains("(cfg.get(\"time_font_scale\") or {}).get(key, 100)"));
+        assert!(qt.contains("(cfg.get(\"time_font_offset\") or {}).get(key, 0)"));
+        // 字号变大时框高联动，避免切底
+        assert!(qt.contains("self._time_offset = offset"));
+        assert!(qt.contains("h = m[1] + top_h + m[3]"));
+    }
+
+    #[test]
+    fn weather_content_toggles_are_wired_end_to_end() {
+        // 配置字段 + 路由读写 + Qt 设置项 + 可见性/布局，缺一不可。
+        let cfg = include_str!("config.rs");
+        assert!(cfg.contains("pub show_date: bool"));
+        assert!(cfg.contains("pub show_weather: bool"));
+        assert!(cfg.contains("show_date: true"));
+        assert!(cfg.contains("show_weather: true"));
+        let route = include_str!("gallery.rs");
+        assert!(route.contains("query_param(&query, \"show_date\")"));
+        assert!(route.contains("query_param(&query, \"show_weather\")"));
+        assert!(route.contains("\"show_date\": c.show_date"));
+        assert!(route.contains("\"show_weather\": c.show_weather"));
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("\"显示日期\""));
+        assert!(qt.contains("\"显示天气\""));
+        assert!(qt.contains("_on_show_date_toggle"));
+        assert!(qt.contains("_on_show_weather_toggle"));
+        assert!(qt.contains("_sync_weather_settings_visibility"));
+        assert!(qt.contains("def _apply_visibility(self):"));
+        assert!(qt.contains("self.right.setVisible(show_weather)"));
+        assert!(qt.contains("top_h = max(left_h, weather_h) if show_weather else left_h"));
+        // 开关必须直接作用于浮层，不能只等后端回发 weathercfg 命令。
+        assert!(qt.contains("def apply_content_flags(self, show_date=None, show_weather=None):"));
+        assert!(qt.contains("self.weather.apply_content_flags(show_date=on)"));
+        assert!(qt.contains("self.weather.apply_content_flags(show_weather=on)"));
+    }
+
+    #[test]
+    fn time_combos_support_mouse_wheel() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("self.combo.on_wheel = self._on_wheel"),
+                "时间字体下拉必须支持滚轮");
+        assert!(qt.contains("wheel=True, wheel_step=-1"),
+                "上下位置下拉必须支持滚轮，且上滚对应上移");
+        assert!(qt.contains("\"时间字号\", \"当前字体的数字大小\", scale_opts, cur_scale, c, wheel=True"));
+        assert!(qt.contains("def wheelEvent(self, e):"));
+        assert!(qt.contains("if cb is not None and (obj is self or self.isAncestorOf(obj)):"),
+                "弹层内滚轮必须转给宿主下拉，不能滚动菜单");
+    }
+
+    #[test]
+    fn weather_toggle_reasserts_below_after_show() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("def _reassert_below(self):"));
+        assert!(qt.contains("self._reassert_below()"),
+                "重新显示天气卡片后必须重发 EWMH BELOW，避免盖住其它窗口");
+        assert!(qt.contains("cfg = dict(getattr(self.weather, \"cfg\", None) or {})"),
+                "启动命令只能更新基础字段，不能覆盖持久化的字体设置");
+    }
+
+    #[test]
+    fn weather_overlay_font_state_survives_restart() {
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("self.weather.reload_cfg()"),
+                "启动时应从磁盘恢复天气浮层配置");
+        assert!(qt.contains("cfg.update({"),
+                "Rust 启动命令只能 merge 基础字段，不能清空字体配置");
+    }
+
+    #[test]
+    fn time_style_controls_do_not_restart_overlay() {
+        let qt = include_str!("gallery_qt.py");
+        // 字号/位置的 itemData 是 int：信号必须是 object，不能是 str，
+        // 否则 emit 抛 TypeError，回调不执行（用户看到「改了没反应」）。
+        assert!(qt.contains("class SettingsComboRow(QWidget):"));
+        assert!(qt.contains("changed = pyqtSignal(object)"));
+        assert!(qt.contains("self.weather.apply_time_style(key, scale=val)"));
+        assert!(qt.contains("self.weather.apply_time_style(key, offset=val)"));
+        // 纯样式变更只重排，不走 show/hide + 联网刷新。
+        assert!(qt.contains("basic_same = bool(old) and all(old.get(k) == cfg.get(k) for k in basic_keys)"),
+                "非样式字段未变时必须只重排，否则天气卡片会 show/hide 重启");
+        assert!(qt.contains("_settings_busy_until = time.time() + 20"),
+                "样式调整期间必须屏蔽看门狗自杀");
+        assert!(qt.contains("if time.time() < getattr(self, \"_settings_busy_until\", 0):"),
+                "看门狗未屏蔽设置期请求");
+        assert!(qt.contains("def apply_time_style(self, key, scale=None, offset=None):"));
+        assert!(qt.contains("避免一次字体切换把整张天气卡片带崩"),
+                "字体渲染缺少异常回退，可能把卡片带崩");
+    }
+
+    #[test]
+    fn font_change_cannot_crash_weather_overlay() {
+        let qt = include_str!("gallery_qt.py");
+        // Python 层兜底：漏网异常只记日志，绝不把常驻画廊/天气卡片带崩。
+        assert!(qt.contains("def _install_exception_guard():"));
+        assert!(qt.contains("_install_exception_guard()"),
+                "main() 必须安装全局异常钩子");
+        assert!(qt.contains("sys.excepthook = hook"));
+        // CSS 字重必须转成 Qt 合法值：setWeight(500) 实测会变成 116。
+        assert!(qt.contains("def _qt_weight(weight):"));
+        assert!(qt.contains("f.setWeight(_qt_weight(weight))"));
+        assert!(qt.contains("f.setWeight(_qt_weight(400))"));
+        // 字体相关槽/布局全部包一层：异常只回退默认字体，不冒泡。
+        assert!(qt.matches("@_guard_slot").count() >= 6,
+                "字体回调与布局缺少异常隔离");
+        assert!(qt.contains("def _fallback_time_font(self):"));
+        assert!(qt.contains("self._fallback_time_font()"));
+        assert!(qt.contains("def _apply_geometry_impl(self):"));
+        // 看门狗先看父进程：Rust 还活着时，后端线程忙导致的 TCP 抖动不算退出。
+        assert!(qt.contains("def _parent_alive():"));
+        assert!(qt.contains("if self._parent_alive():"));
+    }
+
+    #[test]
+    fn time_font_scale_uses_wheel_and_signed_position_labels() {
+        let qt = include_str!("gallery_qt.py");
+        // 三个时间下拉都启用滚轮：字号上滚加大；位置列表上方是“+”，上滚上移。
+        assert!(qt.contains("wheel=False, wheel_step=1):"));
+        assert!(qt.contains("self.combo.on_wheel = self._on_wheel"));
+        assert!(qt.contains("def wheelEvent(self, e):"),
+                "QComboBox 默认滚轮会连菜单一起滚，必须覆盖");
+        assert!(qt.contains("cb = getattr(owner, \"on_wheel\", None)"),
+                "弹层里的滚轮也要调字号而不是滚菜单");
+        assert!(qt.contains("step = self._wheel_step if delta > 0 else -self._wheel_step"));
+        assert!(qt.contains("cur_scale, c, wheel=True"));
+        // 位置文案：上为正、下为负。
+        assert!(qt.contains("(\"+%d\" % -v) if v < 0 else (\"-%d\" % v) if v > 0 else \"适中\""));
+        assert!(qt.contains("(\"+%d\" % -int(val) if int(val) < 0 else \"-%d\" % int(val))"));
+        assert!(!qt.contains("上移 %d"), "旧的上移提示仍在");
+        assert!(!qt.contains("下移 %d"), "旧的下移提示仍在");
+    }
+
+    #[test]
+    fn local_http_bypasses_proxy_and_watchdog_uses_tcp() {
+        let qt = include_str!("gallery_qt.py");
+        // 本机 HTTP 必须绕过 http_proxy：代理 502/超时会让看门狗误杀常驻进程。
+        assert!(qt.contains("_LOCAL_OPENER = urllib.request.build_opener("));
+        assert!(qt.contains("urllib.request.ProxyHandler({})"));
+        assert!(qt.contains("with _LOCAL_OPENER.open(BASE + path, timeout=timeout)"));
+        // 看门狗只探后端 TCP 端口，HTTP 层抖动不再计入「父进程已退出」。
+        assert!(qt.contains("s = socket.create_connection((\"127.0.0.1\", PORT), timeout=2)"));
+        // 仅窗口图标允许读 /favicon.png；看门狗段必须已换成 TCP 探测。
+        assert_eq!(qt.matches("http_get(\"/favicon.png\", timeout=2)").count(), 1,
+                   "看门狗仍在用 HTTP 响应判断存活");
+    }
+
+    #[test]
+    fn dropdown_popups_close_on_outside_click() {
+        let qt = include_str!("gallery_qt.py");
+        // 自绘圆角弹层补上 Qt.Popup 自带的「点外面收起」行为。
+        assert!(qt.contains("app.installEventFilter(self)"));
+        assert!(qt.contains("def eventFilter(self, obj, e):"));
+        assert!(qt.contains("elif t in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):"));
+        assert!(qt.contains("self._popup.set_owner(self)"));
+        assert!(qt.contains("self.list.set_owner(self.input)"));
+        // 字体/字号/位置三个下拉与城市定位输入框同宽 110px。
+        assert_eq!(qt.matches("self.combo.setFixedSize(110, 28)").count(), 2,
+                   "字体行与通用下拉行都应是 110px");
+        assert!(qt.contains("self.input.setFixedWidth(110)"));
+    }
+
+    #[test]
+    fn time_style_ranges_are_narrow() {
+        let qt = include_str!("gallery_qt.py");
+        let route = include_str!("gallery.rs");
+        assert!(qt.contains("TIME_SCALE_VALUES = (80, 90, 100, 110, 120)"));
+        assert!(qt.contains("TIME_OFFSET_VALUES = (-15, -10, -5, 0, 5, 10, 15)"));
+        assert!(qt.contains("for v in TIME_SCALE_VALUES"));
+        assert!(qt.contains("for v in TIME_OFFSET_VALUES"));
+        assert!(qt.contains("TIME_SCALE_MIN, TIME_SCALE_MAX = TIME_SCALE_VALUES[0], TIME_SCALE_VALUES[-1]"));
+        assert!(qt.contains("TIME_OFFSET_MIN, TIME_OFFSET_MAX = TIME_OFFSET_VALUES[0], TIME_OFFSET_VALUES[-1]"));
+        assert!(route.contains("n.clamp(80, 120)"));
+        assert!(route.contains("n.clamp(-15, 15)"));
+    }
+
+    #[test]
+    fn wide_font_scale_is_not_cancelled() {
+        let qt = include_str!("gallery_qt.py");
+        // 压缩比按参考字号量一次后固定：旧写法 base*limit/w 中 w 与 base
+        // 成正比，把 scale 完全抵消，宽体字三档字号最终一样。
+        assert!(qt.contains("w_ref = QFontMetricsF(f).width(\"88:88\")"));
+        assert!(qt.contains("ratio = limit_ref / w_ref"));
+        assert!(qt.contains("base_ref * scale / 100.0 * ratio"));
+        // Qt 缓存 label.font() 导致框高用首次字号，必须记录实际字号。
+        assert!(qt.contains("self._time_px = f.pixelSize()"));
+        assert!(qt.contains("time_px = getattr(self, \"_time_px\", None)"));
+        // 老配置里的超范围档位要钳到最近合法值，否则切换字体后下拉
+        // 停留在上一款的值，用户再点同一档位不触发信号。
+        assert!(qt.contains("v = min(vals, key=lambda x: abs(x - v))"));
+    }
+
+    #[test]
+    fn weather_day_row_columns_have_equal_width() {
+        let qt = include_str!("gallery_qt.py");
+        // 七日预报：日期列与右侧温度列等宽，日期居中占满该列。
+        assert!(qt.contains("dt.setFixedWidth(64)"));
+        assert!(qt.contains("dt.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)"));
+        assert!(qt.contains("temp.setFixedWidth(64)"));
+    }
+
+    #[test]
+    fn source_font_song_is_removed() {
+        let qt = include_str!("gallery_qt.py");
+        let route = include_str!("gallery.rs");
+        assert!(!qt.contains("(\"song\","), "思源宋体仍在字体清单里");
+        assert!(!qt.contains("\"思源宋体\""), "思源宋体仍在下拉文案里");
+        assert!(!route.contains("\"song\""), "思源宋体仍在后端白名单里");
+        assert!(qt.contains("not in {f.key for f in TIME_FONTS}"),
+                "老配置里的 song 未回退到默认字体");
     }
 
     #[test]
