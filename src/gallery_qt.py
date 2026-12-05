@@ -1011,6 +1011,10 @@ class WeatherDayRow(QWidget):
 
 class WeatherOverlay(QWidget):
     """桌面时间天气透明浮层：固定左上角、只在桌面层、不可拖动。"""
+    # 极致简约：小图 = 大图等比缩放（与浮光掠影 230/320 相同的比例）。
+    # 时间/温度/日期/图标/竖线/间距/边距统一乘这个系数，观感完全一致，
+    # 只有整体尺寸不同；用户的时间字号倍率/位置偏移在此基础上再叠加。
+    MINI_SMALL_SCALE = 230.0 / 320.0
     @staticmethod
     def _white(w, size, weight=400, pad_top=0, pad_bottom=0):
         """统一白色文字 + 黑色柔光描边（Qt 不支持 text-shadow，
@@ -1119,7 +1123,12 @@ class WeatherOverlay(QWidget):
         # ——QLabel 的 margin-top 在 QVBoxLayout 里会被吃掉，实测无效。
         self.date_spacer = QWidget()
         self.date_spacer.setAttribute(Qt.WA_TranslucentBackground, True)
-        left_lay.addWidget(self.lbl_time)
+        # 时间 label 用绝对定位（不进布局）：上下位置只平移它自己，
+        # 日期/农历/天气列的位置完全不受影响。占位 widget 在布局里占原高度。
+        self.time_holder = QWidget()
+        self.time_holder.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.lbl_time.setParent(self.left)
+        left_lay.addWidget(self.time_holder)
         left_lay.addWidget(self.date_spacer)
         left_lay.addWidget(self.lbl_date)
         left_lay.addWidget(self.lbl_lunar)
@@ -1149,7 +1158,7 @@ class WeatherOverlay(QWidget):
         right_lay.addWidget(self.lbl_range, 0, Qt.AlignHCenter)
         for w in (self.icon_cell, self.lbl_temp, self.lbl_range):
             w.setCursor(QCursor(Qt.PointingHandCursor))
-            w.mouseReleaseEvent = lambda e: self._toggle_expand()
+            w.mouseReleaseEvent = lambda e: self._weather_clicked()
 
         # stretch 放在 left 与 right 之间：让天气列紧贴卡片右边缘，
         # 右侧留白与 stack 的 10px 一致（此前 stretch 在末尾，天气列被
@@ -1159,6 +1168,60 @@ class WeatherOverlay(QWidget):
         top_lay.addItem(self._mid_stretch)
         top_lay.addWidget(self.right)
         self.stack.addWidget(self.top)
+
+        # 极致简约：时间 | 竖细线 | 天气（横向一字排开），无底色。
+        self.min_panel = QWidget()
+        self.min_panel.setAttribute(Qt.WA_TranslucentBackground, True)
+        mp = QHBoxLayout(self.min_panel)
+        mp.setContentsMargins(0, 0, 0, 0)
+        mp.setSpacing(0)
+        mp.setAlignment(Qt.AlignVCenter)
+        self.m3_time = QLabel("--:--")
+        self.m3_time.setAlignment(Qt.AlignVCenter)
+        # 同经典浮字：时间 label 绝对定位，布局里只留占位 widget，
+        # 上下位置只平移时间本身，竖线与天气块不跟着动。
+        self.m3_time_holder = QWidget()
+        self.m3_time_holder.setAttribute(Qt.WA_TranslucentBackground, True)
+        # 时间挂在 holder 内，用相对坐标定位；holder 随布局移动时时间自动跟随，
+        # 避免首次布局未稳定时读到错误的 x，导致时间横向错位压到天气。
+        self.m3_time.setParent(self.m3_time_holder)
+        self.m3_sep = QWidget()
+        self.m3_sep.setFixedSize(1, 34)
+        self.m3_sep.setStyleSheet("background:rgba(255,255,255,120);")
+        self.m3_right = QWidget()
+        mr = QVBoxLayout(self.m3_right)
+        mr.setContentsMargins(0, 0, 0, 0)
+        mr.setSpacing(0)
+        self.m3_top = QWidget()
+        mt = QHBoxLayout(self.m3_top)
+        mt.setContentsMargins(0, 0, 0, 0)
+        mt.setSpacing(4)  # 实际值由 _apply_alt_geometry 按大/小图比例设置
+        mt.setAlignment(Qt.AlignLeft)
+        self.m3_icon = WeatherIcon("cloud", 18)
+        self.m3_temp = QLabel("--°")
+        mt.addWidget(self.m3_icon, 0, Qt.AlignVCenter)
+        mt.addWidget(self.m3_temp, 0, Qt.AlignVCenter)
+        self.m3_date = QLabel("")
+        self.m3_date.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        mr.addWidget(self.m3_top, 0, Qt.AlignLeft)
+        mr.addWidget(self.m3_date, 0, Qt.AlignLeft)
+        mp.addStretch(1)
+        mp.addWidget(self.m3_time_holder, 0, Qt.AlignVCenter)
+        # 横排间距用显式 spacer，便于按大/小图比例同步缩放（不能写死 14px）。
+        self.m3_gap_a = QSpacerItem(14, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        self.m3_gap_b = QSpacerItem(14, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        mp.addItem(self.m3_gap_a)
+        mp.addWidget(self.m3_sep, 0, Qt.AlignVCenter)
+        mp.addItem(self.m3_gap_b)
+        mp.addWidget(self.m3_right, 0, Qt.AlignVCenter)
+        mp.addStretch(1)
+        # 极致简约天气侧（图标/温度/日期范围）点击统一跳腾讯天气；
+        # 时间侧不响应点击。浮光掠影大图仍保持点击天气展开七天的原行为。
+        for w in (self.m3_top, self.m3_icon, self.m3_temp, self.m3_date, self.m3_right):
+            w.setCursor(QCursor(Qt.PointingHandCursor))
+            w.mouseReleaseEvent = lambda e: self._weather_clicked()
+        self.stack.addWidget(self.min_panel)
+        self.min_panel.hide()
 
         # 七天区（展开才显示）
         self.week = QWidget()
@@ -1202,11 +1265,14 @@ class WeatherOverlay(QWidget):
         basic_same = bool(old) and all(old.get(k) == cfg.get(k) for k in basic_keys)
         want_visible = bool(cfg.get("enabled", True))
         self.cfg = cfg
+        # 即使走短路，也要把 size/position 同步到实例字段：风格切换时
+        # apply_style 可能改了快照里的 size 而 basic_keys 恰好未变，
+        # 旧实现只调 _apply_geometry() 不改 size_mode，浮层按旧尺寸渲染。
+        self.size_mode = cfg.get("size", "big")
+        self.position = cfg.get("position", "top-right")
         if basic_same and self.isVisible() == want_visible:
             self._apply_geometry()
             return
-        self.size_mode = self.cfg.get("size", "big")
-        self.position = self.cfg.get("position", "top-right")
         enabled = bool(self.cfg.get("enabled", True))
         # 大卡展开七天后切到小卡：必须收起 week，否则 week 仍 visible 但
         # 高度按小卡算，七天行会和顶部时间/天气挤在一起重叠。
@@ -1262,6 +1328,44 @@ class WeatherOverlay(QWidget):
         self.cfg = cfg
         self._apply_geometry()
 
+    # 两种卡片风格。classic 沿用 0.2.77 原布局（零回归）；minimal 用独立
+    # 面板按示意图排版，不复用 classic 的 label，避免 reparent 打乱已验证
+    # 的经典布局。两种风格统一无底色（透明浮字）。
+    # 温度焦点（temp）已按用户要求移除，旧配置会回退 classic。
+    _STYLE_METRICS = {
+        "classic": dict(time=1.0, temp=1.0, icon=1.0, lunar=True, range=True,
+                        panel="top"),
+        "minimal": dict(time=0.68, temp=0.82, icon=0.82, lunar=False, range=False,
+                        panel="min_panel"),
+    }
+
+    def _style_key(self):
+        key = (self.cfg or {}).get("style", "classic") or "classic"
+        return key if key in self._STYLE_METRICS else "classic"
+
+    def _style_metrics(self):
+        return self._STYLE_METRICS[self._style_key()]
+
+    def _stage_style(self, met):
+        """把非当前风格的面板隐藏，并清掉旧版本残留的背板样式。
+
+        0.2.78 早期版本给 glass/temp 加过背板底色；这里对所有风格统一清空，
+        保证旧配置也不会残留背板。仅风格变化时动，避免闪烁。
+        """
+        key = self._style_key()
+        if getattr(self, "_staged_style", None) != key:
+            self.top.setStyleSheet("")
+            for name in ("top", "min_panel"):
+                w = getattr(self, name, None)
+                if w is not None:
+                    w.setVisible(name == met["panel"])
+            # 切风格时收起七天展开，避免 week 高度按旧面板计算造成重叠。
+            if self.expanded:
+                self.expanded = False
+                self._collapse_timer.stop()
+                self.week.hide()
+            self._staged_style = key
+
     def _fallback_time_font(self):
         """字体相关异常后的最后兜底：用系统默认字体重画时间，不再碰字体族。"""
         try:
@@ -1285,8 +1389,12 @@ class WeatherOverlay(QWidget):
         cfg = self.cfg or {}
         show_date = bool(cfg.get("show_date", True))
         show_weather = bool(cfg.get("show_weather", True))
+        met = self._style_metrics()
         self.lbl_date.setVisible(show_date)
-        self.lbl_lunar.setVisible(show_date)
+        # 农历除受「显示日期」开关控制外，还受风格参数约束（极致简约不显示农历）。
+        self.lbl_lunar.setVisible(show_date and met["lunar"])
+        # 温度范围同样受「显示天气」开关 + 风格参数约束（极致简约不显示范围）。
+        self.lbl_range.setVisible(show_weather and met["range"])
         self.date_spacer.setVisible(show_date)
         self.right.setVisible(show_weather)
         if not show_weather and self.expanded:
@@ -1302,6 +1410,109 @@ class WeatherOverlay(QWidget):
             0, 0,
             QSizePolicy.Expanding if show_weather else QSizePolicy.Ignored,
             QSizePolicy.Minimum)
+
+    def _sync_alt_panels(self):
+        """把 classic 面板的数据同步到 minimal 面板（共用同一份快照）。"""
+        raw = self.lbl_date.text() or ""
+        parts = raw.split()
+        dtxt = parts[0] if parts else raw
+        rng = self.lbl_range.text() or ""
+        self.m3_time.setText(self.lbl_time.text() or "--:--")
+        self.m3_temp.setText(self.lbl_temp.text() or "--°")
+        self.m3_date.setText(("%s · %s" % (dtxt, rng)) if rng else dtxt)
+
+    def _alt_time_font(self, label, px, scale=100, offset=0):
+        """极致简约时间字体：字体族跟随用户选择，字号=风格基准×倍率，
+        上下位置用 QSS padding 推文字（与浮光掠影同一套语义）。返回最终字号。
+        """
+        cfg = self.cfg or {}
+        key = cfg.get("time_font", "") or "default"
+        final = max(16, int(round(px * scale / 100.0)))
+        try:
+            meta = time_font_meta(key)
+            f = QFont(meta.family)
+            f.setPixelSize(final)
+            f.setWeight(_qt_weight(meta.weight))
+            label.setFont(f)
+        except Exception:
+            _write_exception("_alt_time_font: %s" % key)
+        # 位置偏移不再用 padding（会撑大面板、把竖线和天气块一起推走），
+        # 由 _apply_alt_geometry 在布局结束后单独 move 时间 label。
+        self._white(label, final, 400)
+        return final
+
+    def _apply_alt_geometry(self, small):
+        """极致简约：小图是大图的等比缩小版，观感一致、只是尺寸不同。"""
+        cfg = self.cfg or {}
+        # 极致简约固定显示日期与天气：设置页的「显示日期/显示天气」两个开关
+        # 对该风格隐藏且不生效，不管旧配置里存的是 true/false 都完整展示。
+        show_weather = True
+        self._sync_alt_panels()
+        self.m3_sep.setVisible(True)
+        self.m3_right.setVisible(True)
+        # 小图/大图统一缩放系数（230/320≈0.719，与浮光掠影的小/大比例一致）。
+        # 时间、温度、日期、图标、竖线、横排间距、卡片边距全部由它推导，
+        # 避免以前「时间缩到 0.56、图标/天气只缩到 0.75」的观感割裂。
+        k = self.MINI_SMALL_SCALE if small else 1.0
+
+        def px(v):
+            return max(1, int(round(v * k)))
+
+        base_time_px = px(80)
+        key = cfg.get("time_font", "") or "default"
+        scale = _clamp_int((cfg.get("time_font_scale") or {}).get(key, 100),
+                           100, TIME_SCALE_MIN, TIME_SCALE_MAX)
+        offset = _clamp_int((cfg.get("time_font_offset") or {}).get(key, 0),
+                            0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        time_px = self._alt_time_font(self.m3_time, base_time_px, scale, offset)
+        self._time_offset = offset
+        # 位置偏移不参与布局高度：面板高度固定，竖线与天气块不会跟着移动。
+        temp_px = px(34)
+        date_px = px(21)
+        base_sep_h = px(68)
+        icon_sz = px(38)
+        base_top_h = px(116)
+        # 字号/位置放大后按实际占用高度撑开；小图仍按同比例留余量，不裁字。
+        top_h = max(base_top_h, time_px + px(40))
+        sep_h = min(top_h - px(8), int(round(base_sep_h * time_px / base_time_px)))
+        self._white(self.m3_temp, temp_px, 300)
+        self._white(self.m3_date, date_px)
+        self.m3_icon.set_size(icon_sz)
+        self.m3_sep.setFixedSize(1, sep_h)
+        self.min_panel.setFixedHeight(top_h)
+        m = (px(11), px(11), px(13), px(10))
+        self.stack.setContentsMargins(*m)
+        # 横排两块间距 / 图标与温度间距同比缩放，保证小图就是大图的缩小版。
+        gap = px(14)
+        self.m3_gap_a.changeSize(gap, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        self.m3_gap_b.changeSize(gap, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        self.m3_top.layout().setSpacing(px(4))
+        # 横排宽度：大图 460，小图按同一系数缩小；字号变大时同步加宽。
+        base_w = px(460) + max(0, time_px - base_time_px)
+        h = m[1] + top_h + m[3]
+        self.setFixedSize(base_w, h)
+        # 与 classic 一致：上/右墨迹到屏幕边缘固定，右下角时卡片贴底。
+        if small:
+            m_top, m_bottom, m_right = 26, 33, 31
+        else:
+            m_top, m_bottom, m_right = 24, 37, 32
+        from PyQt5.QtWidgets import QApplication as _QA
+        scr = _QA.desktop().availableGeometry(self)
+        x = scr.right() - base_w - m_right
+        y = scr.bottom() - h - m_bottom if self.position == "bottom-right" else scr.top() + m_top
+        self.move(x, y)
+        # 时间 label 绝对定位到占位 widget 的位置 + 偏移：占位参与布局，
+        # 所以竖线/天气块位置固定；时间可正负移动且不被布局 clamp。
+        self.min_panel.layout().activate()
+        tw = max(1, self.m3_time.sizeHint().width())
+        th = time_px + px(16)
+        self.m3_time_holder.setFixedSize(tw, th)
+        # 占位块尺寸变化后必须再激活一次布局：否则横排仍用旧几何，
+        # 大字号/大偏移时时间 label 会被裁在窗口外。
+        self.min_panel.layout().activate()
+        # 相对 holder 定位：x 恒为 0，y 叠加偏移；holder 本身参与布局，
+        # 所以竖线/天气块位置固定，时间可正负移动且不被布局 clamp。
+        self.m3_time.setGeometry(0, offset, tw, th)
 
     def _reassert_below(self):
         """show() 后重发 EWMH BELOW：KWin 重新 map 会丢置底状态。"""
@@ -1325,9 +1536,9 @@ class WeatherOverlay(QWidget):
                             0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
         base_ref = 48 if small else 86
         limit_ref = 150 if small else 230
-        # 上下位置：正偏移用 padding-top 往下推，负偏移用 padding-bottom 往上推。
-        pad_top = offset if offset > 0 else 0
-        pad_bottom = -offset if offset < 0 else 0
+        # 上下位置不再走 QSS padding：padding 会撑大 label 的 sizeHint，
+        # 布局随之重排，把日期/农历/天气整列一起推走。这里只记录偏移量，
+        # 等布局结束后用 move() 平移时间 label 本身，其它文字保持原位。
         try:
             f = QFont(family)
             f.setPixelSize(base_ref)
@@ -1349,7 +1560,7 @@ class WeatherOverlay(QWidget):
             # 首次设进去的值（实测三档字号下始终返回 51px），不能拿它算框高。
             # 显式记录本次最终字号，供 _apply_geometry 联动撑开时间框。
             self._time_px = f.pixelSize()
-            self._white(self.lbl_time, self._time_px, weight, pad_top, pad_bottom)
+            self._white(self.lbl_time, self._time_px, weight)
         except Exception:
             # 个别字体在特定渲染后端可能抛异常；回退系统默认字体，
             # 避免一次字体切换把整张天气卡片带崩。记录一次便于事后定位
@@ -1360,7 +1571,7 @@ class WeatherOverlay(QWidget):
             f.setWeight(_qt_weight(400))
             self.lbl_time.setFont(f)
             self._time_px = f.pixelSize()
-            self._white(self.lbl_time, self._time_px, 400, pad_top, pad_bottom)
+            self._white(self.lbl_time, self._time_px, 400)
         self._time_offset = offset
 
     @_guard_slot
@@ -1374,6 +1585,12 @@ class WeatherOverlay(QWidget):
 
     def _apply_geometry_impl(self):
         small = self.size_mode == "small"
+        met = self._style_metrics()
+        # 风格外壳（面板显隐）只在切换风格时重排，避免频繁闪烁。
+        self._stage_style(met)
+        if self._style_key() == "minimal":
+            self._apply_alt_geometry(small)
+            return
         # 先按「显示日期 / 显示天气」更新子控件可见性和左右弹簧。
         self._apply_visibility()
         show_weather = bool((self.cfg or {}).get("show_weather", True))
@@ -1381,9 +1598,19 @@ class WeatherOverlay(QWidget):
         # 设计图：时间大且细、日期/农历白色、竖线右侧白色天气。
         # 全部用 _white 统一设白色 + Qt 阴影描边（text-shadow 在 Qt 无效会变黑字）。
         self._apply_time_font()
+        # 各风格的时间字号倍率：在 _apply_time_font 已算好的字号上再按比例缩放。
+        if met["time"] != 1.0:
+            tp = max(16, int(round((getattr(self, "_time_px", 0) or (48 if small else 86))
+                                   * met["time"])))
+            f = QFont(self.lbl_time.font())
+            f.setPixelSize(tp)
+            self.lbl_time.setFont(f)
+            self._white(self.lbl_time, tp, 400)
+            self._time_px = tp
         self._white(self.lbl_date, 12 if small else 14)
         self._white(self.lbl_lunar, 11 if small else 13)
-        self._white(self.lbl_temp, 26 if small else 34, 300)
+        self._white(self.lbl_temp,
+                    int(round((26 if small else 34) * met["temp"])), 300)
         self._white(self.lbl_range, 11 if small else 14)
         # 日期/农历首字的字形左留白比大号时间数字小，视觉上会比时间靠左；
         # 缩进 6px 让三者墨迹左边缘对齐（时间数字"1"底部横画在 x≈24）。
@@ -1391,15 +1618,18 @@ class WeatherOverlay(QWidget):
         self.lbl_lunar.setIndent(6)
         # 农历/温度范围是否显示由 _apply_visibility() 按开关决定，
         # 不再在这里无条件 setVisible(True) 覆盖用户设置。
-        # 时间框高按实际字号联动：默认大卡 80/小卡 50（实测 86px/48px 数字的
-        # 最小完整显示高度），字号倍率调大或位置下移时按字号等比撑开，避免切底；
-        # 缩小则回收高度，卡片不会留白。偏移绝对值也计入，保证上下移动不裁字。
+        # 时间框高只按字号联动，不再计入上下位置偏移：偏移若参与高度计算，
+        # date_y/time_h 会连带把日期、农历和天气列一起推走。位置改由布局
+        # 结束后的 move() 单独平移时间 label，其它文字保持原位。
         time_px = getattr(self, "_time_px", None) or (48 if small else 86)
         base_px = 48 if small else 86
         time_h = max(50 if small else 80, int(round(time_px / base_px * (50 if small else 80))))
-        time_h += abs(getattr(self, "_time_offset", 0))
         date_h = 18 if small else 22
         lunar_h = 16 if small else 20
+        # 风格隐藏农历时把行高回收为 0，卡片不留白；range 隐藏同理。
+        if not met["lunar"]:
+            lunar_h = 0
+        range_h = lunar_h if met["range"] else 0
         # 时间/日期间距：桌面 X11 下 86px 数字下降部低，gap 需≥8px 才不压日期。
         gap = 9 if small else 13
         # 左侧结构：时间 + spacer(gap) + 日期 + 农历（日期农历紧凑，只有一个 spacer）。
@@ -1409,6 +1639,12 @@ class WeatherOverlay(QWidget):
         # 天气列的三行仍按原日期/农历行区间定位，所以隐藏日期但保留天气时，
         # top 高度不能跟着塌掉；天气整体隐藏时才按剩余内容收紧卡片高度。
         weather_h = time_h + gap + date_h + lunar_h
+        # 温度焦点风格放大温度后，温度块高度可能超过「日期+农历」区间，
+        # 天气列需要额外高度容纳，否则温度/范围行溢出卡片被裁切。
+        if met["temp"] > 1.0:
+            temp_h_calc = max(30 if small else 42,
+                              int(round((30 if small else 42) * met["temp"])))
+            weather_h = max(weather_h, time_h + gap + temp_h_calc + range_h)
         top_h = max(left_h, weather_h) if show_weather else left_h
         # 四边距：内容区高度必须 == top 高度(top_h)，否则 QVBoxLayout 压缩浮层。
         # 大卡 156-(上11+下10)=135=top_h；小卡 120-(上13+下14)=93=top_h。
@@ -1417,6 +1653,9 @@ class WeatherOverlay(QWidget):
         self.stack.setContentsMargins(*m)
         self.top.setFixedHeight(top_h)
         self.right.setFixedHeight(top_h)
+        # 占位必须继承时间文字宽度：否则空 widget 的 sizeHint 宽度为 0，
+        # left 列被日期文字撑窄，时间 label 跟着变窄，11:04 会被裁成 11。
+        self.time_holder.setFixedSize(max(1, self.lbl_time.sizeHint().width()), time_h)
         self.lbl_time.setFixedHeight(time_h)
         # 时间/日期间距用 spacer 撑开（QLabel 的 margin-top 在垂直布局里被吃掉）
         self.date_spacer.setFixedHeight(gap)
@@ -1430,7 +1669,7 @@ class WeatherOverlay(QWidget):
         self.left.layout().activate()
         # 天气图标：大卡 46、小卡 32。图标在 cell 内下移 13/10px（用户实测
         # 16/12px 略低，按比例各回收 3/2px；与温度墨迹仍有充足净空）。
-        icon_sz = 32 if small else 46
+        icon_sz = int(round((32 if small else 46) * met["icon"]))
         icon_down = 10 if small else 13
         self.wx_icon.setFixedSize(icon_sz, icon_sz)
         self.wx_icon.isize = icon_sz
@@ -1446,7 +1685,9 @@ class WeatherOverlay(QWidget):
         # 即温度+范围两行占满日期+农历两行的 y 区间，右列与左列视觉齐平。
         # 大小卡用同一套相对定位，观感一致、只是字号按比例缩放。
         temp_h = 30 if small else 42
-        range_h = lunar_h
+        # 温度焦点风格把温度字号放大约 1.38 倍，框高同步撑开，避免字形被裁。
+        if met["temp"] > 1.0:
+            temp_h = max(temp_h, int(round(temp_h * met["temp"])))
         date_y = time_h + gap          # 日期行在 left 内的 y
         lunar_y = date_y + date_h      # 农历行在 left 内的 y
         temp_y = lunar_y + lunar_h - temp_h - range_h   # 温度块底部 = 农历底部
@@ -1493,6 +1734,10 @@ class WeatherOverlay(QWidget):
         x = scr.right() - w - m_right
         y = scr.bottom() - h - m_bottom if bottom else scr.top() + m_top
         self.move(x, y)
+        # 时间上下位置：时间 label 是 left 的绝对定位子控件，不参与布局，
+        # 所以正负偏移都能生效且日期/农历/天气列保持原位（负坐标不被布局 clamp）。
+        off = getattr(self, "_time_offset", 0) or 0
+        self.lbl_time.setGeometry(0, off, self.time_holder.width(), time_h)
 
     def _tick(self):
         from datetime import datetime
@@ -1510,7 +1755,8 @@ class WeatherOverlay(QWidget):
                 elif want:
                     # 已显示但规格/位置可能被别的路径改过，顺带对齐。
                     if (self.size_mode != cfg.get("size", "big") or
-                            self.position != cfg.get("position", "top-right")):
+                            self.position != cfg.get("position", "top-right") or
+                            self._style_key() != (cfg.get("style", "classic") or "classic")):
                         self.reload_cfg()
         # 显示桌面交互守护：点显示桌面时卡片消失可接受；随后点桌面/其它窗口
         # 时主动退出显示桌面，让 KWin 原生恢复卡片（详见方法注释）。
@@ -1521,6 +1767,8 @@ class WeatherOverlay(QWidget):
             now.month, now.day, "周" + "一二三四五六日"[now.weekday()]))
         lunar, _ = _lunar_info(now)
         self.lbl_lunar.setText("农历" + lunar if lunar else "")
+        # 两种新风格用独立面板，需同步时间与日期文本。
+        self._sync_alt_panels()
         # 每 10 分钟刷新一次天气数据
         t = time.time()
         if not hasattr(self, "_last_wx") or t - self._last_wx > 600:
@@ -1575,6 +1823,10 @@ class WeatherOverlay(QWidget):
             self.lbl_range.setText("%d°/%d°" % (round(hi), round(lo)))
         else:
             self.lbl_range.setText("")
+        # 新风格面板的天气行同步（图标/天气描述/温度/温度范围）。
+        self._wx_desc = top_desc or ""
+        self.m3_icon.set_kind(self._wx_kind(top_code, top_desc))
+        self._sync_alt_panels()
         # 七天数据没变就别重建行。切大小卡/位置都要走 reload_cfg → _load_weather，
         # 反复 deleteLater + 新建 7 行是切换卡顿的来源之一。
         row_key = json.dumps(days, sort_keys=True, ensure_ascii=False)
@@ -1600,6 +1852,17 @@ class WeatherOverlay(QWidget):
                 self._rows.append(row)
         if self.expanded:
             self._apply_geometry()
+
+    def _weather_clicked(self):
+        """点天气区域的分流：浮光掠影大图保持展开/收起七天不变；
+        极致简约（大图/小图）与浮光掠影小图都打开当前城市的腾讯天气页。"""
+        if self._style_key() == "classic" and self.size_mode == "big":
+            self._toggle_expand()
+            return
+        try:
+            self._open_tencent()
+        except Exception:
+            _write_exception("_weather_clicked")
 
     def _toggle_expand(self):
         if self.size_mode == "small":
@@ -1758,7 +2021,7 @@ class WeatherOverlay(QWidget):
 
     def _poll_outside_click(self):
         """点浮层外（含桌面空白处）：左键按下沿触发即收起；再点天气区由
-        right 的 _toggle_expand 处理，这里靠 mouse 位置排除，避免重复收起。"""
+        right 的 _weather_clicked 处理，这里靠 mouse 位置排除，避免重复收起。"""
         x = self._init_x11()
         if not x:
             return
@@ -2065,6 +2328,12 @@ class SettingsSegment(QWidget):
             b.setChecked(v == val)
         self.changed.emit(val)
 
+    def set_value(self, val):
+        """静默同步选中项，不触发 changed（切换风格后回显用）。"""
+        self.value = val
+        for v, b in self.btns:
+            b.setChecked(v == val)
+
     def apply_colors(self, c):
         self.c = c
         self.lab_title.setStyleSheet(
@@ -2133,8 +2402,12 @@ class CityListPopup(QWidget):
             "QListWidget#citylist { background:transparent; border:0; outline:0; "
             "color:%s; font-size:12px; }"
             "QListWidget#citylist::item { padding:5px 8px; border-radius:6px; }"
-            "QListWidget#citylist::item:hover { background:%s; }" %
-            (c["text"], c["btn"]))
+            "QListWidget#citylist::item:hover { background:%s; }"
+            # 0.2.78：自绘弹层此前没设选中态，deepin 浅色主题下选中项文字
+            # 继承系统高亮变白、背景却是弹层白底，卡片风格当前项几乎看不见。
+            # 显式给选中项 accent 蓝底白字，与原生下拉一致。
+            "QListWidget#citylist::item:selected { background:%s; color:#ffffff; }" %
+            (c["text"], c["btn"], c["accent"]))
         self.update()
 
     def set_owner(self, w):
@@ -2322,6 +2595,11 @@ class SettingsFontRow(QWidget):
     def _on_change(self, i):
         self.changed.emit(self.combo.itemData(i))
 
+    def set_value(self, val):
+        """静默同步字体下拉，不触发 changed（切换风格后回显用）。"""
+        idx = next((i for i, f in enumerate(TIME_FONTS) if f.key == val), 0)
+        self.combo.setCurrentIndex(idx)
+
     def apply_colors(self, c):
         _apply_settings_combo_colors(self, c)
 
@@ -2381,12 +2659,22 @@ class SettingsComboRow(QWidget):
             self.combo.setCurrentIndex(idx)
 
     def set_value(self, val):
-        """不触发 changed 地更新显示（切换字体时同步该字体的记忆值）。
+        """不触发 changed 地更新显示（切换字体/风格时同步记忆值）。
 
-        老配置可能有已下架的档位（如 130%）。若直接忽略，下拉会停留在
-        上一款字体的值，用户再点同一档位不会触发 currentIndexChanged，
-        表现为「换字体后设置也无效」。这里钳到合法范围再定位。
+        0.2.78：卡片风格下拉复用本类，itemData 是 'classic'/'minimal' 字符串。
+        旧实现无条件 int(val)，切风格回显时抛 ValueError，异常从
+        _sync_style_controls 冒泡，导致 set_size/reload_cfg 全被跳过——
+        表现为「切到浮光掠影显示小图」。先按 itemData 字符串精确匹配，
+        命中即用；数值档位（字号/位置）仍走原来的钳位逻辑。
         """
+        # 字符串 itemData 优先：风格 key 这类值不能被 int() 强转。
+        if isinstance(val, str):
+            for i, (v, _l) in enumerate(self.options):
+                if str(v) == val:
+                    self.combo.blockSignals(True)
+                    self.combo.setCurrentIndex(i)
+                    self.combo.blockSignals(False)
+                    return
         try:
             v = int(val)
         except (TypeError, ValueError):
@@ -2921,6 +3209,7 @@ class Gallery(QWidget):
         if hasattr(self, "set_daily"):
             for w in (self.set_daily, self.set_pause, self.set_weather):
                 w.apply_colors(c)
+            self.set_style.apply_colors(c)
             self.set_size.apply_colors(c)
             self.set_pos.apply_colors(c)
             self.set_time_font.apply_colors(c)
@@ -3043,7 +3332,7 @@ class Gallery(QWidget):
             "智能暂停", "窗口最大化时暂停壁纸轮换", sp.get("enabled", False), c)
         self.set_pause.toggled.connect(self._on_smart_pause_toggle)
         self.set_weather = SettingsToggle(
-            "桌面天气", "桌面壁纸显示时间及天气", wx.get("enabled", True), c)
+            "时钟天气", "桌面壁纸显示时间及天气", wx.get("enabled", True), c)
         self.set_weather.toggled.connect(self._on_weather_toggle)
         self.set_show_date = SettingsToggle(
             "显示日期", "天气卡片显示日期和农历", wx.get("show_date", True), c)
@@ -3051,8 +3340,16 @@ class Gallery(QWidget):
         self.set_show_weather = SettingsToggle(
             "显示天气", "天气卡片显示图标和温度", wx.get("show_weather", True), c)
         self.set_show_weather.toggled.connect(self._on_show_weather_toggle)
+        # 卡片风格：两种不同设计风格，切换后 7 项设置各自独立保存。
+        style_opts = [("classic", "浮光掠影"), ("minimal", "极致简约")]
+        cur_style = wx.get("style", "classic") or "classic"
+        if cur_style not in {k for k, _ in style_opts}:
+            cur_style = "classic"
+        self.set_style = SettingsComboRow(
+            "卡片风格", "不同设计风格", style_opts, cur_style, c)
+        self.set_style.changed.connect(self._on_style_change)
         self.set_size = SettingsSegment(
-            "天气卡片", "大图或小图", [("big", "大图"), ("small", "小图")],
+            "卡片大小", "大图或小图", [("big", "大图"), ("small", "小图")],
             wx.get("size", "big"), c)
         self.set_size.changed.connect(self._on_size_change)
         self.set_pos = SettingsSegment(
@@ -3085,14 +3382,14 @@ class Gallery(QWidget):
             "时间字号", "当前字体的数字大小", scale_opts, cur_scale, c, wheel=True)
         self.set_font_scale.changed.connect(self._on_font_scale_change)
         self.set_font_pos = SettingsComboRow(
-            "上下位置", "时间在卡片中的高低", pos_opts, cur_offset, c,
+            "时间位置", "时间在卡片中的高低", pos_opts, cur_offset, c,
             wheel=True, wheel_step=-1)
         self.set_font_pos.changed.connect(self._on_font_pos_change)
         self.set_city = CitySetting(wx.get("city", ""), c)
         self.set_city.picked.connect(self._on_city_picked)
         for w in (self.set_daily, self.set_pause,
                   self.set_weather, self.set_show_date, self.set_show_weather,
-                  self.set_size, self.set_pos,
+                  self.set_style, self.set_size, self.set_pos,
                   self.set_time_font, self.set_font_scale, self.set_font_pos, self.set_city):
             self.settings_layout.addWidget(w)
         self.settings_layout.addStretch(1)
@@ -3143,12 +3440,92 @@ class Gallery(QWidget):
         self.weather.apply_content_flags(show_weather=on)
 
     def _sync_weather_settings_visibility(self):
-        """桌面天气关闭时隐藏全部子设置，避免用户困惑。"""
+        """桌面天气关闭时隐藏全部子设置；极致简约再隐藏两个内容开关。
+
+        极致简约固定显示日期与天气，这两个开关对该风格不展示也不生效；
+        两种风格都支持时间字体/字号/时间位置，只是缩放基准不同。
+        """
         on = getattr(self, "set_weather", None) is not None and self.set_weather.on
         for w in (self.set_show_date, self.set_show_weather,
-                  self.set_size, self.set_pos, self.set_time_font,
-                  self.set_font_scale, self.set_font_pos, self.set_city):
+                  self.set_style, self.set_size, self.set_pos,
+                  self.set_time_font, self.set_font_scale,
+                  self.set_font_pos, self.set_city):
             w.setVisible(on)
+        style = (getattr(self, "_wx_cfg", None) or {}).get("style", "classic")
+        try:
+            style = self.set_style.combo.currentData() or style
+        except Exception:
+            pass
+        if style == "minimal":
+            self.set_show_date.setVisible(False)
+            self.set_show_weather.setVisible(False)
+
+    def _on_style_change(self, val):
+        self._settings_busy_until = time.time() + 20
+        try:
+            http_json("/weathercfg/set?style=" + val)
+        except Exception:
+            pass
+        # 切换风格后其它 7 项配置可能随之改变（每套风格独立保存），
+        # 同步设置页各控件显示，并把新配置立即应用到浮层。
+        try:
+            wx = http_json("/weathercfg") or {}
+        except Exception:
+            wx = {}
+        self._wx_cfg = wx
+        key = wx.get("time_font", "") or "default"
+        if key not in {f.key for f in TIME_FONTS}:
+            key = "default"
+        self._font_key = key
+        # 0.2.78：任何单个控件同步异常都不能打断后面的 reload_cfg，
+        # 否则面板停在旧值、浮层按新快照渲染，出现「切风格大小图错乱」。
+        try:
+            self._sync_style_controls(wx, key)
+        except Exception:
+            _write_exception("_sync_style_controls")
+        # 新风格不支持字体/字号/位置，按当前风格重算设置项显隐。
+        try:
+            self._sync_weather_settings_visibility()
+        except Exception:
+            _write_exception("_sync_weather_settings_visibility")
+        # 不预设 cfg：让 reload_cfg 自己读磁盘并与旧值比较，才能正确识别
+        # size/position 是否随风格改变，决定走完整重载还是仅重排。
+        if self.weather is not None:
+            try:
+                self.weather.reload_cfg()
+            except Exception:
+                _write_exception("reload_cfg after style change")
+        self.toast("已切换到「%s」" % {
+            "classic": "浮光掠影", "minimal": "极致简约"}.get(val, val))
+
+    def _sync_style_controls(self, wx, key):
+        """切换风格后把设置页各控件同步到新风格保存的值。"""
+        def set_val(widget, value):
+            try:
+                widget.blockSignals(True)
+                widget.set_value(value)
+            finally:
+                widget.blockSignals(False)
+        set_val(self.set_style, wx.get("style", "classic")
+                if wx.get("style", "classic") in ("classic", "minimal")
+                else "classic")
+        set_val(self.set_size, wx.get("size", "big"))
+        set_val(self.set_pos, wx.get("position", "top-right"))
+        set_val(self.set_time_font, key)
+        sm = _clamp_int((wx.get("time_font_scale") or {}).get(key, 100),
+                        100, TIME_SCALE_MIN, TIME_SCALE_MAX)
+        om = _clamp_int((wx.get("time_font_offset") or {}).get(key, 0),
+                        0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        set_val(self.set_font_scale, sm)
+        set_val(self.set_font_pos, om)
+        # 开关类用 setOn 同步
+        for w, v in ((self.set_show_date, wx.get("show_date", True)),
+                     (self.set_show_weather, wx.get("show_weather", True))):
+            try:
+                w.blockSignals(True)
+                w.set_on(bool(v))
+            finally:
+                w.blockSignals(False)
 
     def _on_size_change(self, val):
         try:
