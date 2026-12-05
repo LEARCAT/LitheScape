@@ -15,7 +15,11 @@ import sys
 import re
 import json
 import os
+import socket
 import time
+import traceback
+import functools
+from collections import namedtuple
 from datetime import date
 import urllib.request
 import subprocess
@@ -30,7 +34,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
     QScrollArea, QGraphicsDropShadowEffect, QComboBox, QFrame, QGridLayout,
-    QLineEdit, QListWidget, QListWidgetItem,
+    QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QSpacerItem,
 )
 from PyQt5.QtNetwork import QTcpServer, QHostAddress
 
@@ -63,6 +67,173 @@ DARK = {
 # 16:9 大图按宽度 380 缩放得 380x213，上下各留 (233-213)/2=10px，
 # 与左右 GUTTER=10 完全一致——消除大图下方那条明显偏宽的灰色空白。
 WIN_W, WIN_H = 400, 497
+# 天气卡片时间字体（0.2.76）。用具名字段代替裸元组：此前按位置解包 5 字段时
+# 一旦字段数变动就抛 ValueError 让 Qt 脚本退出（用户看到画廊和浮层一起消失）。
+# 系统自带的「系统默认」不随包分发；其余 20 款随 deb 装到
+# /usr/share/fonts/truetype/lithescape/。
+TimeFont = namedtuple("TimeFont", "key label family weight bundled")
+TIME_FONTS = [
+    TimeFont("default",   "系统默认",   "Noto Sans CJK SC", 200, True),
+    TimeFont("led",       "数码字体",   "LED",              400, False),
+    TimeFont("orbitron",  "科幻机甲",   "Orbitron",         500, False),
+    TimeFont("sharetech", "科技终端",   "Share Tech Mono",  400, False),
+    TimeFont("oxanium",   "赛博电竞",   "Oxanium",          500, False),
+    TimeFont("audiowide", "未来宽体",   "Audiowide",        400, False),
+    TimeFont("rajdhani",  "工业细长",   "Rajdhani",         300, False),
+    TimeFont("grotesk",   "现代几何",   "Space Grotesk",    400, False),
+    TimeFont("wallpoet",  "霓虹灯管",   "Wallpoet",         400, False),
+    TimeFont("monoton",   "霓虹条纹",   "Monoton",          400, False),
+    TimeFont("tektur",    "可变科幻",   "Tektur",           400, False),
+    TimeFont("chakrapetch", "棱角科技", "Chakra Petch",     400, False),
+    TimeFont("quantico",  "战术科技",   "Quantico",         400, False),
+    TimeFont("aldrich",   "工业方体",   "Aldrich",          400, False),
+    TimeFont("electrolize", "荧光电极", "Electrolize",      400, False),
+    TimeFont("blackops",  "军事模板",   "Black Ops One",    400, False),
+    TimeFont("russo",     "重装方块",   "Russo One",        400, False),
+    TimeFont("keania",    "粗犷标题",   "Keania One",       400, False),
+    TimeFont("dseg7",     "老计算器",   "DSEG7 Classic",    400, False),
+    TimeFont("sairastencil", "模板科技", "Saira Stencil One", 400, False),
+    TimeFont("fugaz",     "霓虹厚体",   "Fugaz One",        400, False),
+]
+FONT_DIR = "/usr/share/fonts/truetype/lithescape"
+# 字号/位置的可调区间集中定义：下拉选项与渲染 clamp 共用同一份，
+# 避免两处数字漂移（用户要求 80~120% / -15~15）。
+TIME_SCALE_VALUES = (80, 90, 100, 110, 120)
+TIME_OFFSET_VALUES = (-15, -10, -5, 0, 5, 10, 15)
+TIME_SCALE_MIN, TIME_SCALE_MAX = TIME_SCALE_VALUES[0], TIME_SCALE_VALUES[-1]
+TIME_OFFSET_MIN, TIME_OFFSET_MAX = TIME_OFFSET_VALUES[0], TIME_OFFSET_VALUES[-1]
+
+
+def _clamp_int(value, default, lo, hi):
+    """脏配置安全转 int 并钳制到 [lo, hi]；无效值回退 default。"""
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Qt 脚本异常兜底：字体渲染/设置回调一旦抛 Python 异常，绝不让它带崩常驻画廊。
+# 日志落盘便于事后定位，但用户侧表现为「字体没切成/回退默认」，而不是程序消失。
+_EXCEPTION_LOG = os.path.expanduser("~/.local/state/lithescape/qt-exceptions.log")
+# 同一处异常 5 秒内只落盘一次：滚轮连续切字体时异常可能高频重复，
+# 不节流的话日志会瞬间膨胀。日志只用于事后定位，重复条目没有价值。
+_EXCEPTION_LAST = {}
+_EXCEPTION_DEDUP_SEC = 5.0
+# 日志上限 256KB，超过就只保留尾部：避免长期常驻时无限增长。
+_EXCEPTION_LOG_MAX = 256 * 1024
+
+
+def _write_exception(where, exc_type=None, exc=None, tb=None):
+    try:
+        now = time.time()
+        last = _EXCEPTION_LAST.get(where, 0.0)
+        if now - last < _EXCEPTION_DEDUP_SEC:
+            return
+        _EXCEPTION_LAST[where] = now
+        os.makedirs(os.path.dirname(_EXCEPTION_LOG), exist_ok=True)
+        if tb is not None:
+            text = "".join(traceback.format_exception(exc_type, exc, tb))
+        else:
+            text = traceback.format_exc()
+        entry = "\n=== %s %s ===\n%s" % (
+            where, time.strftime("%Y-%m-%d %H:%M:%S"), text)
+        # 超限则截断保留尾部（保留最近一次异常上下文）。
+        try:
+            if os.path.getsize(_EXCEPTION_LOG) > _EXCEPTION_LOG_MAX:
+                with open(_EXCEPTION_LOG, "r", encoding="utf-8", errors="ignore") as fp:
+                    tail = fp.read()[-_EXCEPTION_LOG_MAX // 2:]
+                with open(_EXCEPTION_LOG, "w", encoding="utf-8") as fp:
+                    fp.write(tail)
+        except OSError:
+            pass
+        with open(_EXCEPTION_LOG, "a", encoding="utf-8") as fp:
+            fp.write(entry)
+    except Exception:
+        pass
+
+
+def _guard_slot(fn):
+    """装饰字体相关槽函数：异常只记录，不向 Qt 事件循环冒泡。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            _write_exception(fn.__name__)
+            return None
+    return wrapper
+
+
+def _install_exception_guard():
+    """兜底捕获漏网的 Python 异常（含 PyQt 槽函数），避免整窗异常退出。"""
+    def hook(exc_type, exc, tb):
+        _write_exception("qt-excepthook", exc_type, exc, tb)
+    sys.excepthook = hook
+
+
+# 字体元数据沿用 CSS 写法（200/300/400/500），但 QFont.setWeight 只接受
+# 0~99。曾经直接 setWeight(500)，实测 PyQt 里会变成 116 这种非法字重，
+# 长时间运行后切字体容易触发字体引擎异常。这里统一转换成合法 Qt 字重。
+_QT_WEIGHT_MAP = {
+    100: 0,    # Thin
+    200: 20,   # ExtraLight
+    300: 25,   # Light
+    400: 50,   # Normal
+    500: 57,   # Medium
+    600: 63,   # DemiBold
+    700: 75,   # Bold
+    800: 81,   # ExtraBold
+    900: 87,   # Black
+}
+
+
+def _qt_weight(weight):
+    """CSS 数字字重 -> Qt 合法字重；已经是 0~99 的原样返回。"""
+    try:
+        w = int(weight)
+    except (TypeError, ValueError):
+        return 50
+    if w in _QT_WEIGHT_MAP:
+        return _QT_WEIGHT_MAP[w]
+    if 0 <= w <= 99:
+        return w
+    if w >= 900:
+        return 87
+    if w >= 700:
+        return 75
+    if w >= 600:
+        return 63
+    if w >= 500:
+        return 57
+    if w >= 300:
+        return 25
+    if w >= 200:
+        return 20
+    return 50
+
+
+def register_time_fonts():
+    """注册随包安装的时间字体。QFontDatabase 加载后按 family 名即可引用。
+    系统自带字体无需注册；缺字体时静默跳过，QFont 自动回退默认字体。"""
+    from PyQt5.QtGui import QFontDatabase
+    try:
+        names = sorted(os.listdir(FONT_DIR))
+    except OSError:
+        return
+    for name in names:
+        if name.lower().endswith(".ttf"):
+            try:
+                QFontDatabase.addApplicationFont(os.path.join(FONT_DIR, name))
+            except Exception:
+                pass
+
+
+def time_font_meta(key):
+    for font in TIME_FONTS:
+        if font.key == key:
+            return font
+    return TIME_FONTS[0]
+
 # 小窗左右留白。
 GUTTER = 10
 # 缩略图网格：每行固定 4 张、固定显示 3 行，间距 10px。
@@ -87,8 +258,14 @@ FOV_PRESETS = [
     ("登录时", 0, "login"),
     ("唤醒时", 0, "wake"),
 ]
+# 本机回环请求必须绕过系统/会话代理。deepin 会话里若设置了 http_proxy，
+# urllib 会先把 127.0.0.1 的请求发给代理，代理返回 502 或超时；看门狗连续
+# 3 次失败就会 app.quit()，表现为「改字体时天气卡片/整个画廊突然退出」。
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_get(path, timeout=6):
-    with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
+    with _LOCAL_OPENER.open(BASE + path, timeout=timeout) as r:
         return r.read()
 
 
@@ -801,7 +978,10 @@ class WeatherDayRow(QWidget):
         lab = QLabel(label)
         lab.setFixedWidth(40)
         dt = QLabel(date_str)
-        dt.setFixedWidth(52)
+        # 日期列与右侧温度列等宽（用户截图红框标注：两列间隔宽度要一致）。
+        # 居中让日期文字占满这一列，不再显得比右侧温度列窄一截。
+        dt.setFixedWidth(64)
+        dt.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
         icon = WeatherIcon(kind, 18)
         temp = QLabel("%d°/%d°" % (round(hi), round(lo)))
         temp.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -832,11 +1012,23 @@ class WeatherDayRow(QWidget):
 class WeatherOverlay(QWidget):
     """桌面时间天气透明浮层：固定左上角、只在桌面层、不可拖动。"""
     @staticmethod
-    def _white(w, size, weight=400):
+    def _white(w, size, weight=400, pad_top=0, pad_bottom=0):
         """统一白色文字 + 黑色柔光描边（Qt 不支持 text-shadow，
-        必须用 QGraphicsDropShadowEffect，否则整条样式失效变黑字）。"""
-        style = ("color:#ffffff; background:transparent; font-size:%dpx; font-weight:%d;"
-                 % (size, weight))
+        必须用 QGraphicsDropShadowEffect，否则整条样式失效变黑字）。
+        pad_top/pad_bottom 用于时间字体的上下位置微调（按字体单独记忆）。"""
+        style = ("color:#ffffff; background:transparent; font-size:%dpx;"
+                 "padding-top:%dpx; padding-bottom:%dpx;"
+                 % (size, pad_top, pad_bottom))
+        # 字重只通过 QFont 设置：QSS 的 font-weight 数字在 Qt 里基本被忽略，
+        # 而 QFont.setWeight 收到的必须是 0~99，非法值（如 500→116）会让字体
+        # 引擎进入异常状态。先设 QFont 再设不含 font-weight 的 QSS，字号一致。
+        try:
+            f = QFont(w.font())
+            f.setPixelSize(max(1, int(size)))
+            f.setWeight(_qt_weight(weight))
+            w.setFont(f)
+        except Exception:
+            _write_exception("_white.setFont")
         # 大小卡切换会反复调用本方法；样式没变就别再 setStyleSheet，
         # 否则每次都触发样式重算+整棵控件树重绘，X11 下肉眼可见卡顿。
         if getattr(w, "_wx_style", None) != style:
@@ -905,6 +1097,10 @@ class WeatherOverlay(QWidget):
         top_lay = QHBoxLayout(self.top)
         top_lay.setContentsMargins(0, 0, 0, 0)
         top_lay.setSpacing(0)
+        # 两个弹簧：天气可见时「左内容 | 弹簧 | 天气」；天气隐藏时改成
+        # 「弹簧 | 左内容」，让剩余内容仍贴卡片右边缘（屏幕右边距不变）。
+        self._pre_stretch = QSpacerItem(0, 0, QSizePolicy.Ignored, QSizePolicy.Minimum)
+        self._mid_stretch = QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum)
 
         self.left = QWidget()
         left_lay = QVBoxLayout(self.left)
@@ -958,8 +1154,9 @@ class WeatherOverlay(QWidget):
         # stretch 放在 left 与 right 之间：让天气列紧贴卡片右边缘，
         # 右侧留白与 stack 的 10px 一致（此前 stretch 在末尾，天气列被
         # 推到中间，小卡右侧留白高达 27px）。
+        top_lay.addItem(self._pre_stretch)
         top_lay.addWidget(self.left)
-        top_lay.addStretch(1)
+        top_lay.addItem(self._mid_stretch)
         top_lay.addWidget(self.right)
         self.stack.addWidget(self.top)
 
@@ -996,7 +1193,18 @@ class WeatherOverlay(QWidget):
                 cfg = http_json("/weathercfg") or {}
             except Exception:
                 cfg = {}
+        old = self.cfg or {}
+        # 时间字体/字号/位置是纯样式变更：只要「开关/大小/位置/城市」没变，
+        # 就只更新配置并重排时间框，不走 show/hide + _load_weather。
+        # 这样既覆盖设置页直接 apply_time_style() 后的 Rust 回显，
+        # 也覆盖 auto_located 等附属字段被顺带改写的情况，避免卡片重启。
+        basic_keys = ("enabled", "size", "position", "city", "lat", "lon")
+        basic_same = bool(old) and all(old.get(k) == cfg.get(k) for k in basic_keys)
+        want_visible = bool(cfg.get("enabled", True))
         self.cfg = cfg
+        if basic_same and self.isVisible() == want_visible:
+            self._apply_geometry()
+            return
         self.size_mode = self.cfg.get("size", "big")
         self.position = self.cfg.get("position", "top-right")
         enabled = bool(self.cfg.get("enabled", True))
@@ -1011,16 +1219,168 @@ class WeatherOverlay(QWidget):
             self.show()
             # 浮层停在桌面之上、普通应用窗口之下：不再调用 lower()。
             # 此前 lower() 把窗口压到桌面壁纸以下，导致「开关开着但看不见」。
-            # WA_ShowWithoutActivating + WindowStaysOnBottomHint 已保证不抢焦点、不盖画廊。
+            # 关键：hide()/show() 后 KWin 会丢 BELOW，必须重发 EWMH 状态，
+            # 否则在别的窗口开着时重新打开桌面天气，卡片会盖到窗口之上。
+            self._reassert_below()
         else:
             self.hide()
         self._load_weather()
 
-    def _apply_geometry(self):
+    @_guard_slot
+    def apply_time_style(self, key, scale=None, offset=None):
+        """设置页改动字体/字号/位置后立刻增量应用到浮层，不重建、不重新联网。"""
+        cfg = dict(self.cfg or {})
+        cfg["time_font"] = key or "default"
+        sm = dict(cfg.get("time_font_scale") or {})
+        om = dict(cfg.get("time_font_offset") or {})
+        if scale is not None:
+            sm[cfg["time_font"]] = int(scale)
+        if offset is not None:
+            om[cfg["time_font"]] = int(offset)
+        cfg["time_font_scale"] = sm
+        cfg["time_font_offset"] = om
+        self.cfg = cfg
+        try:
+            self._apply_geometry()
+        except Exception:
+            # 布局阶段任何异常都不允许冒泡到 Qt；退回系统默认字体保住卡片。
+            _write_exception("apply_time_style._apply_geometry")
+            self._fallback_time_font()
+
+    @_guard_slot
+    def apply_content_flags(self, show_date=None, show_weather=None):
+        """设置页切换「显示日期/显示天气」后立即重排浮层。
+
+        以前只靠后端回发 weathercfg 命令间接刷新；若命令丢失或 Qt 正忙，
+        开关看着变了但卡片内容不变。这里直接改内存配置并重排，不联网、不重建。
+        """
+        cfg = dict(self.cfg or {})
+        if show_date is not None:
+            cfg["show_date"] = bool(show_date)
+        if show_weather is not None:
+            cfg["show_weather"] = bool(show_weather)
+        self.cfg = cfg
+        self._apply_geometry()
+
+    def _fallback_time_font(self):
+        """字体相关异常后的最后兜底：用系统默认字体重画时间，不再碰字体族。"""
+        try:
+            small = self.size_mode == "small"
+            f = QFont()
+            f.setPixelSize(48 if small else 86)
+            f.setWeight(_qt_weight(400))
+            self.lbl_time.setFont(f)
+            self._time_px = f.pixelSize()
+            self._time_offset = 0
+            self._white(self.lbl_time, self._time_px, 400)
+        except Exception:
+            _write_exception("_fallback_time_font")
+
+    def _apply_visibility(self):
+        """按「显示日期 / 显示天气」开关只隐藏内容，不重建窗口。
+
+        时间始终显示。天气隐藏时把左列推到卡片右侧，保证剩余内容的
+        屏幕上/右边缘距离与原来一致；日期隐藏时只收起日期/农历两行。
+        """
+        cfg = self.cfg or {}
+        show_date = bool(cfg.get("show_date", True))
+        show_weather = bool(cfg.get("show_weather", True))
+        self.lbl_date.setVisible(show_date)
+        self.lbl_lunar.setVisible(show_date)
+        self.date_spacer.setVisible(show_date)
+        self.right.setVisible(show_weather)
+        if not show_weather and self.expanded:
+            self.expanded = False
+            self._collapse_timer.stop()
+        self.week.setVisible(show_weather and self.expanded and self.size_mode != "small")
+        # 弹簧互换：天气在时左内容贴左、天气贴右；天气隐藏时左内容贴右。
+        self._pre_stretch.changeSize(
+            0, 0,
+            QSizePolicy.Ignored if show_weather else QSizePolicy.Expanding,
+            QSizePolicy.Minimum)
+        self._mid_stretch.changeSize(
+            0, 0,
+            QSizePolicy.Expanding if show_weather else QSizePolicy.Ignored,
+            QSizePolicy.Minimum)
+
+    def _reassert_below(self):
+        """show() 后重发 EWMH BELOW：KWin 重新 map 会丢置底状态。"""
+        self._set_below(True)
+        QTimer.singleShot(80, lambda: self._set_below(True))
+
+    @_guard_slot
+    def _apply_time_font(self):
+        """按配置的时间字体渲染 lbl_time：字体族 + 字号倍率 + 上下位置。
+        字号与位置按字体 key 单独记忆；宽体字按实测字宽等比缩到可用宽内，
+        避免数字被天气列挤掉或裁切。"""
         small = self.size_mode == "small"
+        cfg = self.cfg or {}
+        key = cfg.get("time_font", "") or "default"
+        font = time_font_meta(key)
+        family, weight = font.family, font.weight
+        # 每款字体各自的倍率/位置；同一份区间常量也用于生成设置页下拉。
+        scale = _clamp_int((cfg.get("time_font_scale") or {}).get(key, 100),
+                           100, TIME_SCALE_MIN, TIME_SCALE_MAX)
+        offset = _clamp_int((cfg.get("time_font_offset") or {}).get(key, 0),
+                            0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        base_ref = 48 if small else 86
+        limit_ref = 150 if small else 230
+        # 上下位置：正偏移用 padding-top 往下推，负偏移用 padding-bottom 往上推。
+        pad_top = offset if offset > 0 else 0
+        pad_bottom = -offset if offset < 0 else 0
+        try:
+            f = QFont(family)
+            f.setPixelSize(base_ref)
+            f.setWeight(_qt_weight(weight))
+            # 压缩比必须按「参考字号」量一次后固定下来。旧写法用当前 base 量宽
+            # 再按 base*limit/w 回缩：w 与 base 成正比，scale 被完全抵消，
+            # 导致 orbitron/wallpoet/monoton/audiowide 等宽体字 80/100/120%
+            # 最终都是同一个字号，用户设置字号看起来毫无反应。
+            ratio = 1.0
+            try:
+                w_ref = QFontMetricsF(f).width("88:88")
+                if w_ref > limit_ref:
+                    ratio = limit_ref / w_ref
+            except Exception:
+                pass
+            f.setPixelSize(max(16, int(round(base_ref * scale / 100.0 * ratio))))
+            self.lbl_time.setFont(f)
+            # Qt 在 setStyleSheet 后会缓存字体：label.font().pixelSize() 一直是
+            # 首次设进去的值（实测三档字号下始终返回 51px），不能拿它算框高。
+            # 显式记录本次最终字号，供 _apply_geometry 联动撑开时间框。
+            self._time_px = f.pixelSize()
+            self._white(self.lbl_time, self._time_px, weight, pad_top, pad_bottom)
+        except Exception:
+            # 个别字体在特定渲染后端可能抛异常；回退系统默认字体，
+            # 避免一次字体切换把整张天气卡片带崩。记录一次便于事后定位
+            # 是哪款字体/渲染后端出问题（节流由 _write_exception 负责）。
+            _write_exception("_apply_time_font: %s" % key)
+            f = QFont()
+            f.setPixelSize(48 if small else 86)
+            f.setWeight(_qt_weight(400))
+            self.lbl_time.setFont(f)
+            self._time_px = f.pixelSize()
+            self._white(self.lbl_time, self._time_px, 400, pad_top, pad_bottom)
+        self._time_offset = offset
+
+    @_guard_slot
+    def _apply_geometry(self):
+        """布局异常时只回退字体，不让异常冒泡到 Qt 事件循环。"""
+        try:
+            self._apply_geometry_impl()
+        except Exception:
+            _write_exception("_apply_geometry")
+            self._fallback_time_font()
+
+    def _apply_geometry_impl(self):
+        small = self.size_mode == "small"
+        # 先按「显示日期 / 显示天气」更新子控件可见性和左右弹簧。
+        self._apply_visibility()
+        show_weather = bool((self.cfg or {}).get("show_weather", True))
+        show_date = bool((self.cfg or {}).get("show_date", True))
         # 设计图：时间大且细、日期/农历白色、竖线右侧白色天气。
         # 全部用 _white 统一设白色 + Qt 阴影描边（text-shadow 在 Qt 无效会变黑字）。
-        self._white(self.lbl_time, 48 if small else 86, 200)
+        self._apply_time_font()
         self._white(self.lbl_date, 12 if small else 14)
         self._white(self.lbl_lunar, 11 if small else 13)
         self._white(self.lbl_temp, 26 if small else 34, 300)
@@ -1029,13 +1389,15 @@ class WeatherOverlay(QWidget):
         # 缩进 6px 让三者墨迹左边缘对齐（时间数字"1"底部横画在 x≈24）。
         self.lbl_date.setIndent(6)
         self.lbl_lunar.setIndent(6)
-        # 大小卡内容一致（用户要求）：农历/温度范围在两种规格下都显示。
-        self.lbl_lunar.setVisible(True)
-        self.lbl_range.setVisible(True)
-        # 时间框高：大卡 80、小卡 50。实测（xcb 真实字体）86px 数字在 72px 框
-        # 里墨迹底紧贴框底被裁（用户反馈「时间底部被切」），需 ≥80px 完整显示；
-        # 48px 小卡数字 45px 框同样切底，需 ≥50px。
-        time_h = 50 if small else 80
+        # 农历/温度范围是否显示由 _apply_visibility() 按开关决定，
+        # 不再在这里无条件 setVisible(True) 覆盖用户设置。
+        # 时间框高按实际字号联动：默认大卡 80/小卡 50（实测 86px/48px 数字的
+        # 最小完整显示高度），字号倍率调大或位置下移时按字号等比撑开，避免切底；
+        # 缩小则回收高度，卡片不会留白。偏移绝对值也计入，保证上下移动不裁字。
+        time_px = getattr(self, "_time_px", None) or (48 if small else 86)
+        base_px = 48 if small else 86
+        time_h = max(50 if small else 80, int(round(time_px / base_px * (50 if small else 80))))
+        time_h += abs(getattr(self, "_time_offset", 0))
         date_h = 18 if small else 22
         lunar_h = 16 if small else 20
         # 时间/日期间距：桌面 X11 下 86px 数字下降部低，gap 需≥8px 才不压日期。
@@ -1043,13 +1405,18 @@ class WeatherOverlay(QWidget):
         # 左侧结构：时间 + spacer(gap) + 日期 + 农历（日期农历紧凑，只有一个 spacer）。
         # top 高度 = time_h + gap + date_h + lunar_h。历史 bug 曾写成 gap*2，
         # 导致 top 被撑大溢出内容区、范围行贴卡片底被挤——此处修正为单 gap。
-        left_h = time_h + gap + date_h + lunar_h
-        # 四边距：内容区高度必须 == top 高度(left_h)，否则 QVBoxLayout 压缩浮层。
-        # 大卡 156-(上11+下10)=135=left_h；小卡 120-(上13+下14)=93=left_h。
+        left_h = time_h + (gap + date_h + lunar_h if show_date else 0)
+        # 天气列的三行仍按原日期/农历行区间定位，所以隐藏日期但保留天气时，
+        # top 高度不能跟着塌掉；天气整体隐藏时才按剩余内容收紧卡片高度。
+        weather_h = time_h + gap + date_h + lunar_h
+        top_h = max(left_h, weather_h) if show_weather else left_h
+        # 四边距：内容区高度必须 == top 高度(top_h)，否则 QVBoxLayout 压缩浮层。
+        # 大卡 156-(上11+下10)=135=top_h；小卡 120-(上13+下14)=93=top_h。
         # 左右 bearing 补偿不变（大卡 11/13、小卡 13/14）。
         m = (13, 13, 14, 14) if small else (11, 11, 13, 10)
         self.stack.setContentsMargins(*m)
-        self.top.setFixedHeight(left_h)
+        self.top.setFixedHeight(top_h)
+        self.right.setFixedHeight(top_h)
         self.lbl_time.setFixedHeight(time_h)
         # 时间/日期间距用 spacer 撑开（QLabel 的 margin-top 在垂直布局里被吃掉）
         self.date_spacer.setFixedHeight(gap)
@@ -1097,7 +1464,11 @@ class WeatherOverlay(QWidget):
         self.right.layout().setSpacing(0)
         # 大卡图标水平方向略微左移，让它对齐温度墨迹左缘。
         self.right.layout().setAlignment(self.icon_cell, Qt.AlignLeft)
-        w, h = (self.small_w, self.small_h) if small else (self.big_w, self.big_h)
+        base_w, base_h = (self.small_w, self.small_h) if small else (self.big_w, self.big_h)
+        # 高度 = 上边距 + 实际内容高度 + 下边距。隐藏内容后卡片会收紧，
+        # 但上/右距离仍由下面的固定 margin 保证；放大字号时同样自动撑高。
+        h = m[1] + top_h + m[3]
+        w = base_w
         if self.expanded and not small:
             h += self.row_h * len(getattr(self, "_rows", [])) + 6
         self.setFixedSize(w, h)
@@ -1721,6 +2092,13 @@ class CityListPopup(QWidget):
         self._c = c
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        # 全局事件过滤：点击/滚轮落在弹层和宿主控件之外就自动收起。
+        # Qt.Popup 原生就有这个行为；自绘的普通 QWidget 必须自己补上，
+        # 否则城市候选和时间字号列表会一直悬浮在界面上。
+        self.owner = None
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         # 170px 能完整显示「东莞 · 广东」这类名称+行政区；132px 容纳 3 行候选。
         self.setFixedSize(170, 132)
         lay = QVBoxLayout(self)
@@ -1759,6 +2137,43 @@ class CityListPopup(QWidget):
             (c["text"], c["btn"]))
         self.update()
 
+    def set_owner(self, w):
+        """宿主控件：点它本身不收起（交给它自己的 toggle 逻辑），点别处收起。"""
+        self.owner = w
+
+    def eventFilter(self, obj, e):
+        if not self.isVisible():
+            return False
+        t = e.type()
+        if t == QEvent.Wheel:
+            # 字号下拉：滚轮事件落在弹层列表里时也要调字号，而不是让菜单滚起来。
+            owner = getattr(self, "owner", None)
+            cb = getattr(owner, "on_wheel", None) if owner is not None else None
+            if cb is not None and (obj is self or self.isAncestorOf(obj)):
+                try:
+                    cb(e.angleDelta().y())
+                except Exception:
+                    pass
+                return True  # 已消费，阻止 QListWidget 自己滚动
+            if obj is self or self.isAncestorOf(obj):
+                return False
+            owner = getattr(self, "owner", None)
+            if owner is not None and (obj is owner or owner.isAncestorOf(obj)):
+                return False
+            self.hide()
+        elif t in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            # 弹层内部（含 QListWidget 的 viewport）与宿主控件本身都不拦截。
+            if obj is self or self.isAncestorOf(obj):
+                return False
+            owner = getattr(self, "owner", None)
+            if owner is not None and (obj is owner or owner.isAncestorOf(obj)):
+                return False
+            self.hide()
+        elif t == getattr(QEvent, "ApplicationDeactivate", -1):
+            # 点桌面或其它程序时 Qt 应用收不到鼠标事件，靠应用失活兜底收起。
+            self.hide()
+        return False
+
 
 class RoundedCombo(QComboBox):
     """时间下拉：复用 CityListPopup 自绘圆角弹层替代 QComboBox 原生 Qt.Popup 下拉。
@@ -1772,6 +2187,7 @@ class RoundedCombo(QComboBox):
         super().__init__(parent)
         self._c = c
         self._popup = CityListPopup(c)
+        self._popup.set_owner(self)
         self._popup.itemClicked.connect(self._on_pick)
 
     def _on_pick(self, item):
@@ -1786,6 +2202,25 @@ class RoundedCombo(QComboBox):
             e.accept()
             return
         super().mousePressEvent(e)
+
+    def wheelEvent(self, e):
+        """滚轮只调字号，不让 QComboBox 自己改选项/弹层菜单跟着滚。"""
+        cb = getattr(self, "on_wheel", None)
+        if cb is not None:
+            delta = e.angleDelta().y()
+            if delta == 0:
+                try:
+                    delta = -e.pixelDelta().y()
+                except Exception:
+                    delta = 0
+            try:
+                cb(delta)
+            except Exception:
+                pass
+            e.accept()
+            return
+        # 字体/位置下拉不响应滚轮，交回父级滚动区，避免误改选项。
+        e.ignore()
 
     def _toggle_popup(self):
         if self._popup.isVisible():
@@ -1831,6 +2266,145 @@ class RoundedCombo(QComboBox):
         self._popup.setColors(c)
 
 
+def _apply_settings_combo_colors(row, c):
+    """字体行/字号行/位置行共用的标签与下拉配色。"""
+    row.c = c
+    row.lab_title.setStyleSheet(
+        "QLabel#settitle { color:%s; background:transparent; font-size:13px; }" % c["text"])
+    row.lab_sub.setStyleSheet(
+        "QLabel#setsub { color:%s; background:transparent; font-size:11px; }" % c["muted"])
+    row.combo.setColors(c)
+
+
+class SettingsFontRow(QWidget):
+    """时间字体选择行：左侧标题，右侧圆角下拉（复用 RoundedCombo 自绘弹层）。"""
+    changed = pyqtSignal(str)
+
+    def __init__(self, current, c, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(52)
+        self.c = c
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(6)
+        left = QVBoxLayout()
+        left.setSpacing(1)
+        self.lab_title = QLabel("时间字体")
+        self.lab_title.setObjectName("settitle")
+        self.lab_sub = QLabel("天气卡片数字样式")
+        self.lab_sub.setObjectName("setsub")
+        left.addWidget(self.lab_title)
+        left.addWidget(self.lab_sub)
+        lay.addLayout(left, 1)
+        self.combo = RoundedCombo(c)
+        self.combo.setObjectName("fovpreset")
+        for font in TIME_FONTS:
+            self.combo.addItem(font.label, font.key)
+        idx = next((i for i, f in enumerate(TIME_FONTS) if f.key == current), 0)
+        self.combo.setCurrentIndex(idx)
+        # 与下方「城市定位」输入框同宽 110px（用户要求三个下拉文本框一致）。
+        self.combo.setFixedSize(110, 28)
+        self.combo.currentIndexChanged.connect(self._on_change)
+        # 0.2.77：字体下拉也支持滚轮；CityListPopup 会把弹层里的滚轮转给这里。
+        self.combo.on_wheel = self._on_wheel
+        lay.addWidget(self.combo)
+        self.apply_colors(c)
+
+    def _on_wheel(self, delta):
+        """上滚切上一款字体、下滚切下一款，弹层自身不滚动。"""
+        if not delta:
+            return
+        step = -1 if delta > 0 else 1
+        idx = max(0, min(self.combo.count() - 1, self.combo.currentIndex() + step))
+        if idx != self.combo.currentIndex():
+            self.combo.setCurrentIndex(idx)
+
+    def _on_change(self, i):
+        self.changed.emit(self.combo.itemData(i))
+
+    def apply_colors(self, c):
+        _apply_settings_combo_colors(self, c)
+
+
+class SettingsComboRow(QWidget):
+    """通用设置下拉行：标题 + 副标题 + 圆角下拉。用于时间字号/位置。
+
+    字号/位置的 itemData 是 int，不能像字体 key 那样用 pyqtSignal(str)：
+    PyQt 会在 emit 时抛 TypeError，回调根本不执行（用户看到「改了没反应」）。
+    """
+    changed = pyqtSignal(object)
+
+    def __init__(self, title, subtitle, options, current, c, parent=None,
+                 wheel=False, wheel_step=1):
+        super().__init__(parent)
+        self.setFixedHeight(52)
+        self.c = c
+        self.options = options
+        self._wheel_enabled = wheel
+        # 字号列表升序：上滚=+1（加大）；上下位置列表上方是“+”：上滚=-1（上移）。
+        self._wheel_step = wheel_step
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(6)
+        left = QVBoxLayout()
+        left.setSpacing(1)
+        self.lab_title = QLabel(title)
+        self.lab_title.setObjectName("settitle")
+        self.lab_sub = QLabel(subtitle)
+        self.lab_sub.setObjectName("setsub")
+        left.addWidget(self.lab_title)
+        left.addWidget(self.lab_sub)
+        lay.addLayout(left, 1)
+        self.combo = RoundedCombo(c)
+        self.combo.setObjectName("fovpreset")
+        for val, label in options:
+            self.combo.addItem(label, val)
+        idx = next((i for i, (v, _l) in enumerate(options) if str(v) == str(current)), 0)
+        self.combo.setCurrentIndex(idx)
+        # 与时间字体下拉、下方城市定位输入框同宽 110px。
+        self.combo.setFixedSize(110, 28)
+        self.combo.currentIndexChanged.connect(self._on_change)
+        if wheel:
+            # 由 RoundedCombo.wheelEvent 统一处理：QComboBox 默认 wheelEvent
+            # 会同时改选项并让弹层菜单滚动，必须彻底拦掉。
+            self.combo.on_wheel = self._on_wheel
+        lay.addWidget(self.combo)
+        self.apply_colors(c)
+
+    def _on_wheel(self, delta):
+        """时间字号：上滚加大、下滚减小（位置下拉不挂这个回调）。"""
+        if not self._wheel_enabled or not delta:
+            return
+        step = self._wheel_step if delta > 0 else -self._wheel_step
+        idx = max(0, min(self.combo.count() - 1, self.combo.currentIndex() + step))
+        if idx != self.combo.currentIndex():
+            self.combo.setCurrentIndex(idx)
+
+    def set_value(self, val):
+        """不触发 changed 地更新显示（切换字体时同步该字体的记忆值）。
+
+        老配置可能有已下架的档位（如 130%）。若直接忽略，下拉会停留在
+        上一款字体的值，用户再点同一档位不会触发 currentIndexChanged，
+        表现为「换字体后设置也无效」。这里钳到合法范围再定位。
+        """
+        try:
+            v = int(val)
+        except (TypeError, ValueError):
+            v = int(self.options[0][0])
+        vals = [int(o[0]) for o in self.options]
+        v = min(vals, key=lambda x: abs(x - v))
+        idx = vals.index(v)
+        self.combo.blockSignals(True)
+        self.combo.setCurrentIndex(idx)
+        self.combo.blockSignals(False)
+
+    def _on_change(self, i):
+        self.changed.emit(self.combo.itemData(i))
+
+    def apply_colors(self, c):
+        _apply_settings_combo_colors(self, c)
+
+
 class CitySetting(QWidget):
     """城市定位行：标签 + 搜索框同一行，框内直接显示当前城市。"""
     picked = pyqtSignal(str, str, float, float)
@@ -1866,6 +2440,7 @@ class CitySetting(QWidget):
         # 用自绘圆角的 CityListPopup：deepin 对 Popup 窗口画的方角阴影/
         # setMask 残留会露出矩形白角，自绘方案四角完全透明、不依赖 WM 行为。
         self.list = CityListPopup(c)
+        self.list.set_owner(self.input)
         self.list.hide()
         self.list.itemClicked.connect(self._choose)
         self._results = []
@@ -1948,7 +2523,7 @@ class CitySetting(QWidget):
             "QLabel#settitle { color:%s; background:transparent; font-size:13px; }" % c["text"])
         self.input.setStyleSheet(
             "QLineEdit#cityinput { background:%s; color:%s; border:1px solid %s; "
-            "border-radius:6px; padding:2px 8px; font-size:12px; }" %
+            "border-radius:6px; padding:2px 8px 2px 6px; font-size:12px; }" %
             (c["btn"], c["text"], c["border"]))
         # 圆角背景与边框由 CityListPopup.paintEvent 自绘（不依赖 WM 阴影/遮罩）；
         # 这里只同步内部列表的文字色与 hover 色，保持深浅主题一致。
@@ -2348,6 +2923,9 @@ class Gallery(QWidget):
                 w.apply_colors(c)
             self.set_size.apply_colors(c)
             self.set_pos.apply_colors(c)
+            self.set_time_font.apply_colors(c)
+            self.set_font_scale.apply_colors(c)
+            self.set_font_pos.apply_colors(c)
             self.set_city.apply_colors(c)
         self.settings_area.setStyleSheet(
             "QScrollArea#settings { background:%s; border:0; }" % c["surface"])
@@ -2467,6 +3045,12 @@ class Gallery(QWidget):
         self.set_weather = SettingsToggle(
             "桌面天气", "桌面壁纸显示时间及天气", wx.get("enabled", True), c)
         self.set_weather.toggled.connect(self._on_weather_toggle)
+        self.set_show_date = SettingsToggle(
+            "显示日期", "天气卡片显示日期和农历", wx.get("show_date", True), c)
+        self.set_show_date.toggled.connect(self._on_show_date_toggle)
+        self.set_show_weather = SettingsToggle(
+            "显示天气", "天气卡片显示图标和温度", wx.get("show_weather", True), c)
+        self.set_show_weather.toggled.connect(self._on_show_weather_toggle)
         self.set_size = SettingsSegment(
             "天气卡片", "大图或小图", [("big", "大图"), ("small", "小图")],
             wx.get("size", "big"), c)
@@ -2475,12 +3059,44 @@ class Gallery(QWidget):
             "卡片位置", "右上角或右下角", [("top-right", "右上"), ("bottom-right", "右下")],
             wx.get("position", "top-right"), c)
         self.set_pos.changed.connect(self._on_pos_change)
+        self._wx_cfg = wx
+        self._font_key = wx.get("time_font", "") or "default"
+        # 0.2.76 曾可选的「思源宋体」已移除；老配置里残留的 song 统一回退默认，
+        # 避免下拉显示「系统默认」但配置仍是已下架字体。
+        if self._font_key not in {f.key for f in TIME_FONTS}:
+            self._font_key = "default"
+            wx["time_font"] = "default"
+            try:
+                http_json("/weathercfg/set?time_font=default")
+            except Exception:
+                pass
+        self.set_time_font = SettingsFontRow(self._font_key, c)
+        self.set_time_font.changed.connect(self._on_time_font_change)
+        # 字号/位置按字体各自记忆；下拉选项与渲染 clamp 共用同一份区间常量。
+        scale_opts = [(v, "%d%%" % v) for v in TIME_SCALE_VALUES]
+        # 界面按用户要求：上为正、下为负（+5 表示上移，-5 表示下移）。
+        pos_opts = [(v, ("+%d" % -v) if v < 0 else ("-%d" % v) if v > 0 else "适中")
+                    for v in TIME_OFFSET_VALUES]
+        cur_scale = _clamp_int((wx.get("time_font_scale") or {}).get(self._font_key, 100),
+                               100, TIME_SCALE_MIN, TIME_SCALE_MAX)
+        cur_offset = _clamp_int((wx.get("time_font_offset") or {}).get(self._font_key, 0),
+                                0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        self.set_font_scale = SettingsComboRow(
+            "时间字号", "当前字体的数字大小", scale_opts, cur_scale, c, wheel=True)
+        self.set_font_scale.changed.connect(self._on_font_scale_change)
+        self.set_font_pos = SettingsComboRow(
+            "上下位置", "时间在卡片中的高低", pos_opts, cur_offset, c,
+            wheel=True, wheel_step=-1)
+        self.set_font_pos.changed.connect(self._on_font_pos_change)
         self.set_city = CitySetting(wx.get("city", ""), c)
         self.set_city.picked.connect(self._on_city_picked)
         for w in (self.set_daily, self.set_pause,
-                  self.set_weather, self.set_size, self.set_pos, self.set_city):
+                  self.set_weather, self.set_show_date, self.set_show_weather,
+                  self.set_size, self.set_pos,
+                  self.set_time_font, self.set_font_scale, self.set_font_pos, self.set_city):
             self.settings_layout.addWidget(w)
         self.settings_layout.addStretch(1)
+        self._sync_weather_settings_visibility()
 
     def _on_daily_toggle(self, on):
         try:
@@ -2502,6 +3118,37 @@ class Gallery(QWidget):
             http_json("/weathercfg/set?enabled=%d" % (1 if on else 0))
         except Exception:
             pass
+        self._sync_weather_settings_visibility()
+
+    def _on_show_date_toggle(self, on):
+        self._settings_busy_until = time.time() + 20
+        try:
+            http_json("/weathercfg/set?show_date=%d" % (1 if on else 0))
+        except Exception:
+            pass
+        if getattr(self, "_wx_cfg", None) is not None:
+            self._wx_cfg["show_date"] = bool(on)
+        # 不依赖后端回发命令：立刻重排浮层，关掉就马上看不到日期/农历。
+        self.weather.apply_content_flags(show_date=on)
+
+    def _on_show_weather_toggle(self, on):
+        self._settings_busy_until = time.time() + 20
+        try:
+            http_json("/weathercfg/set?show_weather=%d" % (1 if on else 0))
+        except Exception:
+            pass
+        if getattr(self, "_wx_cfg", None) is not None:
+            self._wx_cfg["show_weather"] = bool(on)
+        # 同上：图标/温度/温度范围立刻隐藏，剩余内容仍贴原上/右边缘。
+        self.weather.apply_content_flags(show_weather=on)
+
+    def _sync_weather_settings_visibility(self):
+        """桌面天气关闭时隐藏全部子设置，避免用户困惑。"""
+        on = getattr(self, "set_weather", None) is not None and self.set_weather.on
+        for w in (self.set_show_date, self.set_show_weather,
+                  self.set_size, self.set_pos, self.set_time_font,
+                  self.set_font_scale, self.set_font_pos, self.set_city):
+            w.setVisible(on)
 
     def _on_size_change(self, val):
         try:
@@ -2514,6 +3161,53 @@ class Gallery(QWidget):
             http_json("/weathercfg/set?position=" + val)
         except Exception:
             pass
+
+    @_guard_slot
+    def _on_time_font_change(self, key):
+        self._settings_busy_until = time.time() + 20
+        try:
+            http_json("/weathercfg/set?time_font=" + key)
+        except Exception:
+            pass
+        self._font_key = key
+        # 切字体后，字号/位置下拉同步显示这款字体各自记忆的值
+        wx = self._wx_cfg if getattr(self, "_wx_cfg", None) else {}
+        self.set_font_scale.set_value(_clamp_int(
+            (wx.get("time_font_scale") or {}).get(key, 100),
+            100, TIME_SCALE_MIN, TIME_SCALE_MAX))
+        self.set_font_pos.set_value(_clamp_int(
+            (wx.get("time_font_offset") or {}).get(key, 0),
+            0, TIME_OFFSET_MIN, TIME_OFFSET_MAX))
+        # 立即应用到浮层：只重排时间框，不走 reload_cfg 的 show/hide + 天气请求。
+        self.weather.apply_time_style(key)
+        self.toast("时间字体已切换为「%s」" % time_font_meta(key).label)
+
+    @_guard_slot
+    def _on_font_scale_change(self, val):
+        self._settings_busy_until = time.time() + 20
+        key = getattr(self, "_font_key", "default") or "default"
+        try:
+            http_json("/weathercfg/set?fontkey=%s&fontscale=%s" % (key, val))
+        except Exception:
+            pass
+        if getattr(self, "_wx_cfg", None) is not None:
+            self._wx_cfg.setdefault("time_font_scale", {})[key] = int(val)
+        self.weather.apply_time_style(key, scale=val)
+        self.toast("当前字体字号已设为 %s%%" % val)
+
+    @_guard_slot
+    def _on_font_pos_change(self, val):
+        self._settings_busy_until = time.time() + 20
+        key = getattr(self, "_font_key", "default") or "default"
+        try:
+            http_json("/weathercfg/set?fontkey=%s&fontoffset=%s" % (key, val))
+        except Exception:
+            pass
+        if getattr(self, "_wx_cfg", None) is not None:
+            self._wx_cfg.setdefault("time_font_offset", {})[key] = int(val)
+        self.weather.apply_time_style(key, offset=val)
+        label = "适中" if int(val) == 0 else ("+%d" % -int(val) if int(val) < 0 else "-%d" % int(val))
+        self.toast("当前字体位置：%s" % label)
 
     def _on_city_picked(self, name, admin, lat, lon):
         from urllib.parse import quote
@@ -2564,7 +3258,11 @@ class Gallery(QWidget):
         # 同步一次配置显示（用户可能在别处改过）
         try:
             wx = http_json("/weathercfg") or {}
+            self._wx_cfg = wx
             self.set_weather.set_on(wx.get("enabled", True))
+            self.set_show_date.set_on(wx.get("show_date", True))
+            self.set_show_weather.set_on(wx.get("show_weather", True))
+            self._sync_weather_settings_visibility()
             self.set_size.value = wx.get("size", "big")
             for v, b in self.set_size.btns:
                 b.setChecked(v == self.set_size.value)
@@ -3406,13 +4104,34 @@ class Gallery(QWidget):
         self.ka.timeout.connect(self._check_parent)
         self.ka.start(5000)
 
-    def _check_parent(self):
+    @staticmethod
+    def _parent_alive():
+        """Rust 父进程还在就不允许看门狗自杀（改字体时后端线程忙不算死）。"""
         try:
-            http_get("/favicon.png", timeout=2)
+            ppid = os.getppid()
+            return ppid > 1 and os.path.exists("/proc/%d" % ppid)
+        except Exception:
+            return False
+
+    def _check_parent(self):
+        # 改字体/字号/位置会同步写后端配置并触发天气刷新；后端线程忙时
+        # TCP 探测也可能瞬时失败。给 20 秒静默期 + 连续 8 次（40 秒）失败才
+        # 退出；更关键的是先看父进程：只要 Rust 主程序还活着就绝不自杀。
+        if time.time() < getattr(self, "_settings_busy_until", 0):
+            self.fatal_ticks = 0
+            return
+        if self._parent_alive():
+            self.fatal_ticks = 0
+            return
+        try:
+            # 只看后端 TCP 端口是否还在监听，不再用 HTTP 响应判定父进程存活：
+            # 代理、502、HTTP 层瞬时抖动都不该让常驻画廊自杀。
+            s = socket.create_connection(("127.0.0.1", PORT), timeout=2)
+            s.close()
             self.fatal_ticks = 0
         except Exception:
             self.fatal_ticks += 1
-            if self.fatal_ticks >= 3:
+            if self.fatal_ticks >= 8:
                 QTimer.singleShot(0, self.app.quit)
 
     def on_new_connection(self):
@@ -3442,20 +4161,26 @@ class Gallery(QWidget):
                 try:
                     # Rust 端 format!("{}", bool) 发的是 "true"/"false"，而旧代码
                     # 只认 "1" → 启动命令永远把 enabled 判成 false，浮层不显示。
-                    self.weather.cfg = {"enabled": len(parts) > 1 and parts[1] in ("1", "true", "True"),
-                                        "size": parts[2] if len(parts) > 2 else "big",
-                                        "position": parts[3] if len(parts) > 3 else "top-right"}
-                    self.weather.size_mode = self.weather.cfg["size"]
-                    self.weather.position = self.weather.cfg["position"]
+                    # 只更新启动命令带的基础字段，不能覆盖磁盘配置里的字体/
+                    # 字号/位置；否则软件重启后浮层回退默认字体（0.2.77 修复）。
+                    cfg = dict(getattr(self.weather, "cfg", None) or {})
+                    cfg.update({
+                        "enabled": len(parts) > 1 and parts[1] in ("1", "true", "True"),
+                        "size": parts[2] if len(parts) > 2 else "big",
+                        "position": parts[3] if len(parts) > 3 else "top-right",
+                    })
+                    self.weather.cfg = cfg
+                    self.weather.size_mode = cfg["size"]
+                    self.weather.position = cfg["position"]
                     if self.weather.size_mode == "small":
                         self.weather.expanded = False
                         self.weather.week.hide()
-                    enabled = self.weather.cfg["enabled"]
+                    enabled = cfg["enabled"]
                     self.weather._apply_geometry()
                     if enabled:
                         self.weather.show()
-                        # 不再 lower()：WindowStaysOnBottomHint 已保证不盖画廊，
-                        # lower() 反而会让浮层沉到桌面壁纸以下看不见。
+                        # 重新 map 后必须重发 BELOW，避免盖住已打开的窗口。
+                        self.weather._reassert_below()
                         self.weather._load_weather()
                     else:
                         self.weather.hide()
@@ -3468,8 +4193,10 @@ class Gallery(QWidget):
 
 
 def main():
+    _install_exception_guard()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    register_time_fonts()
     g = Gallery(app)
     g.server.newConnection.connect(g.on_new_connection)
     sys.exit(app.exec_())
