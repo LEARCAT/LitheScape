@@ -1573,8 +1573,15 @@ mod tests {
                 "极致简约时间字体必须接受字号倍率与位置偏移");
         assert!(qt.contains("time_px = self._alt_time_font(self.m3_time, base_time_px, scale, offset)"),
                 "极致简约几何必须把倍率/偏移应用到时间");
-        assert!(qt.contains("self.m3_time.setGeometry(0, offset, tw, th)"),
+        assert!(qt.contains("self.m3_time.setGeometry(0, offset + ink_y, tw, th)"),
                 "位置偏移必须用绝对定位平移时间，不能用 padding 撑大布局");
+        assert!(qt.contains("ink_y = int(round(-getattr(self, \"_m3_ink_bias\", 0.0)))"),
+                "绝对定位必须叠加字体墨迹中心补偿，个别字体默认位置才不会偏高/偏低");
+        assert!(qt.contains("def time_ink_bias(font):") &&
+                qt.contains("self._m3_ink_bias = time_ink_bias(self.m3_time.font())"),
+                "墨迹补偿必须走公共函数，新增字体注册到 TIME_FONTS 即自动适用");
+        assert!(qt.contains("self.m3_time.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)"),
+                "时间必须左对齐，短文本才不会居中贴到竖线");
         assert!(!qt.contains("font_supported = style != \"minimal\""),
                 "极致简约不能再隐藏字体三项设置");
         assert!(qt.contains("MINI_SMALL_SCALE = 230.0 / 320.0"),
@@ -1593,6 +1600,36 @@ mod tests {
                 "不能再给小图单独写死时间字号");
         assert!(qt.matches("self.min_panel.layout().activate()").count() >= 2,
                 "占位块尺寸变化后必须再次激活布局，避免极端字号/偏移裁切时间");
+    }
+
+    #[test]
+    fn time_width_uses_88_reference_and_widest_digit_guard() {
+        let qt = include_str!("gallery_qt.py");
+        // 视觉标准以 88:88 为准：字号不按最宽数字压缩，避免宽体字被压小。
+        assert!(qt.contains("w_ref = QFontMetricsF(f).width(\"88:88\")"),
+                "字号压缩比必须以 88:88 为标准，不能按最宽数字");
+        assert!(qt.contains("def _fit_time_width(font):"),
+                "浮光掠影仍保留按字体微调字间距的逻辑");
+        assert!(qt.contains("font.setLetterSpacing(QFont.AbsoluteSpacing, tighten)"),
+                "浮光掠影字距收紧必须温和且与字体字宽挂钩");
+        // 浮光掠影：holder 按 88:88 定宽，label 自身用最宽数字防裁。
+        assert!(qt.contains("QFontMetricsF(self.lbl_time.font()).width(\"88:88\")"),
+                "浮光掠影 holder 必须以 88:88 为标准宽度");
+        assert!(qt.contains("def _widest_time_width(font):"),
+                "必须保留最宽数字测量，用于浮光掠影 label 的防裁兜底");
+        assert!(qt.contains("need_w = self.time_holder.width() + self.right.sizeHint().width() + m[0] + m[2]"),
+                "浮光掠影极端字号必须自动加宽卡片，避免天气列被挤");
+        // 极致简约：按当前文本宽度动态布局，竖线/天气靠右固定，时间向左扩展。
+        assert!(qt.contains("QFontMetricsF(self.m3_time.font()).width(self.m3_time.text())"),
+                "极致简约时间占位必须按当前文本宽度，字符变宽时向左扩展");
+        assert!(qt.contains("need_w = tw + gap * 2 + 1 + right_w + m[0] + m[2]"),
+                "极致简约卡片宽度必须动态，右侧竖线/天气固定");
+        assert!(qt.contains("base_w = int(math.ceil(need_w))"),
+                "极致简约不能再固定卡片宽度，否则宽数字会挤到竖线");
+        assert!(qt.contains("self._m3_time_w = tw"),
+                "必须记录时间宽度，分钟变化时才重算几何避免闪烁");
+        assert!(qt.contains("if w_need != getattr(self, \"_m3_time_w\", None):"),
+                "极致简约必须在时间文本宽度变化时重算几何");
     }
 
     #[test]
@@ -1637,14 +1674,18 @@ mod tests {
                 "经典风格时间必须放在占位 widget 里，避免撑大布局");
         assert!(qt.contains("self.lbl_time.setParent(self.left)"),
                 "经典时间 label 必须绝对定位，不参与布局");
-        assert!(qt.contains("self.lbl_time.setGeometry(0, off, self.time_holder.width(), time_h)"),
-                "时间上下偏移只能通过绝对定位平移 label 本身");
+        assert!(qt.contains("self.lbl_time.setGeometry(0, off + ink_y, self.lbl_time.width(), time_h)"),
+                "时间上下偏移只能通过绝对定位平移 label 本身，并叠加墨迹中心补偿");
+        assert!(qt.contains("time_h 是日期/农历/天气列的布局基准"),
+                "墨迹补偿绝不能改 time_h，否则日期/农历/天气整列会被推走");
+        assert!(qt.contains("ink_y = int(round(-time_ink_bias(self.lbl_time.font())))"),
+                "经典墨迹补偿必须走公共函数，新字体才能自动适用");
         assert!(!qt.contains("time_h += abs(getattr(self, \"_time_offset\", 0))"),
                 "时间框高度不能再计入偏移，否则日期/天气整列会被推走");
         assert!(qt.contains("self.m3_time.setParent(self.m3_time_holder)"),
                 "极致简约时间也必须绝对定位");
-        assert!(qt.contains("self.m3_time.setGeometry(0, offset, tw, th)"),
-                "极致简约时间偏移必须相对 holder 定位");
+        assert!(qt.contains("self.m3_time.setGeometry(0, offset + ink_y, tw, th)"),
+                "极致简约时间偏移必须相对 holder 定位，并叠加墨迹中心补偿");
     }
 
     #[test]
@@ -1790,7 +1831,8 @@ mod tests {
         let qt = include_str!("gallery_qt.py");
         // 压缩比按参考字号量一次后固定：旧写法 base*limit/w 中 w 与 base
         // 成正比，把 scale 完全抵消，宽体字三档字号最终一样。
-        assert!(qt.contains("w_ref = QFontMetricsF(f).width(\"88:88\")"));
+        assert!(qt.contains("w_ref = QFontMetricsF(f).width(\"88:88\")"),
+                "压缩比必须以 88:88 为视觉标准量一次后固定，不能按最宽数字");
         assert!(qt.contains("ratio = limit_ref / w_ref"));
         assert!(qt.contains("base_ref * scale / 100.0 * ratio"));
         // Qt 缓存 label.font() 导致框高用首次字号，必须记录实际字号。
