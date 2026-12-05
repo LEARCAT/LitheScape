@@ -1845,10 +1845,14 @@ class WeatherOverlay(QWidget):
         # 所以正负偏移都能生效且日期/农历/天气列保持原位（负坐标不被布局 clamp）。
         off = getattr(self, "_time_offset", 0) or 0
         # 墨迹中心补偿：只平移时间 label 的 y。time_h 是日期/农历/天气列的布局基准，
-        # 布局基准，绝不能动，否则整列会被一起推走（与极致简约原则一致）。
+        # 绝不能动，否则整列会被一起推走（与极致简约原则一致）。
         # 算法集中在 time_ink_bias()，新字体注册到 TIME_FONTS 即自动适用。
         ink_y = int(round(-time_ink_bias(self.lbl_time.font())))
-        self.lbl_time.setGeometry(0, off + ink_y, self.lbl_time.width(), time_h)
+        # 天气隐藏时左列被弹簧推到卡片右侧，时间需贴左列右缘：label 绝对定位
+        # 不参与布局，x 固定 0 会随 left 宽度（随字体 161~216px）漂移，屏幕
+        # 右边距在 -38~13px 间乱跳。右对齐后所有字体的右边距恒为 stack 右边距。
+        tx = 0 if show_weather else max(0, self.left.width() - self.lbl_time.width())
+        self.lbl_time.setGeometry(tx, off + ink_y, self.lbl_time.width(), time_h)
 
     def _tick(self):
         from datetime import datetime
