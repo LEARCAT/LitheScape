@@ -198,6 +198,74 @@ pub struct WeatherConfig {
     pub show_date: bool,
     /// 是否在天气卡片显示天气图标/温度/温度范围
     pub show_weather: bool,
+    /// 当前卡片风格 key：classic / minimal
+    pub style: String,
+    /// 每种卡片风格独立保存的 7 项配置（size/position/show_date/show_weather/
+    /// time_font/scale/offset）。城市、定位、总开关全局共享，不放这里。
+    #[serde(default)]
+    pub styles: std::collections::HashMap<String, WeatherStyleCfg>,
+}
+
+/// 单套卡片风格独立保存的配置快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherStyleCfg {
+    pub size: String,
+    pub position: String,
+    pub show_date: bool,
+    pub show_weather: bool,
+    pub time_font: String,
+    #[serde(default)]
+    pub time_font_scale: std::collections::HashMap<String, i32>,
+    #[serde(default)]
+    pub time_font_offset: std::collections::HashMap<String, i32>,
+}
+
+impl Default for WeatherStyleCfg {
+    fn default() -> Self {
+        Self {
+            size: "big".into(),
+            position: "top-right".into(),
+            show_date: true,
+            show_weather: true,
+            time_font: String::new(),
+            time_font_scale: std::collections::HashMap::new(),
+            time_font_offset: std::collections::HashMap::new(),
+        }
+    }
+}
+
+/// 两种内置卡片风格及其显示名（Qt 下拉与 Rust 校验共用同一组 key）。
+pub const WEATHER_STYLES: &[(&str, &str)] = &[
+    ("classic", "浮光掠影"),
+    ("minimal", "极致简约"),
+];
+
+impl WeatherConfig {
+    /// 把当前顶层 7 项存成一份风格快照。
+    pub fn snapshot_style(&self) -> WeatherStyleCfg {
+        WeatherStyleCfg {
+            size: self.size.clone(),
+            position: self.position.clone(),
+            show_date: self.show_date,
+            show_weather: self.show_weather,
+            time_font: self.time_font.clone(),
+            time_font_scale: self.time_font_scale.clone(),
+            time_font_offset: self.time_font_offset.clone(),
+        }
+    }
+
+    /// 把某套风格的配置应用到顶层生效字段（不存在则用默认）。
+    pub fn apply_style(&mut self, key: &str) {
+        let s = self.styles.get(key).cloned().unwrap_or_default();
+        self.size = s.size;
+        self.position = s.position;
+        self.show_date = s.show_date;
+        self.show_weather = s.show_weather;
+        self.time_font = s.time_font;
+        self.time_font_scale = s.time_font_scale;
+        self.time_font_offset = s.time_font_offset;
+    }
 }
 
 impl Default for WeatherConfig {
@@ -216,6 +284,8 @@ impl Default for WeatherConfig {
             time_font_offset: std::collections::HashMap::new(),
             show_date: true,
             show_weather: true,
+            style: "classic".into(),
+            styles: std::collections::HashMap::new(),
         }
     }
 }
@@ -248,8 +318,18 @@ pub fn weather_path() -> PathBuf {
     home_dir().join(".local/state/lithescape/weather.json")
 }
 
+/// 把已下线的卡片风格回退到 classic。0.2.78 早期版本曾提供 glass 风格，
+/// 老配置里残留时设置页显示经典、浮层却卡在已删除的背板风格，故读取时归一。
+pub fn normalize_weather_style(c: &mut WeatherConfig) {
+    if !WEATHER_STYLES.iter().any(|(k, _)| *k == c.style) {
+        c.style = "classic".into();
+    }
+}
+
 pub fn load_weather() -> WeatherConfig {
-    load_json(&weather_path())
+    let mut c: WeatherConfig = load_json(&weather_path());
+    normalize_weather_style(&mut c);
+    c
 }
 
 pub fn save_weather(cfg: &WeatherConfig) {
@@ -559,5 +639,68 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(fav_slideshow_secs(&huge), 365 * 86400);
+    }
+
+    #[test]
+    fn weather_styles_keep_seven_fields_isolated() {
+        let mut c = WeatherConfig::default();
+        c.city = "北京".into();
+        c.lat = 39.9;
+        c.lon = 116.4;
+        // classic 上改两项并存快照
+        c.size = "small".into();
+        c.show_date = false;
+        c.styles.insert(c.style.clone(), c.snapshot_style());
+        // 切到 minimal：恢复默认（big / show_date=true）
+        let old = c.style.clone();
+        c.styles.insert(old, c.snapshot_style());
+        c.style = "minimal".into();
+        c.apply_style("minimal");
+        assert_eq!(c.size, "big");
+        assert!(c.show_date);
+        // 城市/定位全局字段不受影响
+        assert_eq!(c.city, "北京");
+        assert_eq!(c.lat, 39.9);
+        // minimal 上改位置与字体并存快照
+        c.position = "bottom-right".into();
+        c.time_font = "orbitron".into();
+        c.styles.insert(c.style.clone(), c.snapshot_style());
+        // 切回 classic：应恢复 small/日期关/右上/默认字体
+        c.style = "classic".into();
+        c.apply_style("classic");
+        assert_eq!(c.size, "small");
+        assert!(!c.show_date);
+        assert_eq!(c.position, "top-right");
+        assert!(c.time_font.is_empty() || c.time_font == "default");
+        // 再切 minimal：保留之前的位置与字体
+        c.style = "minimal".into();
+        c.apply_style("minimal");
+        assert_eq!(c.position, "bottom-right");
+        assert_eq!(c.time_font, "orbitron");
+        assert_eq!(c.city, "北京");
+    }
+
+    #[test]
+    fn removed_styles_are_not_in_catalog() {
+        for removed in ["glass", "temp"] {
+            assert!(WEATHER_STYLES.iter().all(|(k, _)| *k != removed));
+        }
+        assert_eq!(WEATHER_STYLES.len(), 2);
+    }
+
+    #[test]
+    fn legacy_removed_styles_fall_back_to_classic() {
+        let mut c = WeatherConfig::default();
+        for removed in ["glass", "temp"] {
+            c.style = removed.into();
+            normalize_weather_style(&mut c);
+            assert_eq!(c.style, "classic");
+        }
+        // 有效风格不受影响
+        for keep in ["classic", "minimal"] {
+            c.style = keep.into();
+            normalize_weather_style(&mut c);
+            assert_eq!(c.style, keep);
+        }
     }
 }
