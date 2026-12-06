@@ -1474,6 +1474,9 @@ mod tests {
             // 0.2.85：圆角偏好真正参与绘制、底部分隔线挂窗口级、
             // 深色主题图标/提示条随主题重染。
             "QWidget#navsep { background:%s; }", "radius_photo",
+            // 0.2.85 后续修复：分隔线两端按 GUTTER 内缩、导航按钮不吃焦点。
+            "sep_row = QHBoxLayout()", "sep_row.setContentsMargins(GUTTER, 0, GUTTER, 0)",
+            "t.setFocusPolicy(Qt.NoFocus)",
             "QWidget#gallery { background:%s; }", "qt_scrollarea_viewport",
             "QWidget#settingshost {{ background:{bg}; }}",
             "def refresh_row_icon", "def tint_pixmap", "icon_pixmap(name, 18, tint)",
@@ -1948,6 +1951,10 @@ mod tests {
         assert!(qt.contains("class RightAlignDelegate"), "设置值应统一右对齐");
         assert!(qt.contains("self.nav_sep.setObjectName(\"navsep\")"),
                 "底部导航上方应有分隔线");
+        assert!(qt.contains("sep_row.addWidget(self.nav_sep)"),
+                "分隔线应放在带 GUTTER 的布局里，两端与上方内容对齐");
+        assert!(qt.contains("t.setFocusPolicy(Qt.NoFocus)"),
+                "底部导航不应残留蓝色焦点框");
         // 0.2.83：城市输入框收窄到 82px，与右侧值区/时间下拉协调。
         assert!(qt.contains("self.input.setFixedWidth(82)"));
     }

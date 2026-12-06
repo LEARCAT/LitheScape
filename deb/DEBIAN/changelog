@@ -1,3 +1,10 @@
+lithescape (0.2.86) unstable; urgency=medium
+
+  * 底部导航上方分隔线两端对齐上方壁纸卡片/缩略图左右边缘。
+  * 底部导航按钮取消焦点策略，切页后不再残留蓝色焦点框。
+
+ -- 轻格壁纸 <lithescape@local>  Sun, 06 Dec 2026 23:01:34 +0800
+
 lithescape (0.2.85) unstable; urgency=medium
 
   * 修复「窗口圆角」设置不生效：窗口/卡片/控件/弹层/大图/缩略图统一按偏好即时重绘。

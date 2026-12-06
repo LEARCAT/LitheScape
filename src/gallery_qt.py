@@ -3440,6 +3440,9 @@ class Gallery(QWidget):
             t.setObjectName("tab")
             t.setFixedHeight(38)
             t.setCheckable(True)
+            # 切页后 Qt 会在最后点击的 tab 上留一圈蓝色焦点矩形；
+            # 导航用鼠标/触摸即可，取消焦点策略彻底去掉这个残留框。
+            t.setFocusPolicy(Qt.NoFocus)
             # setIcon 需要 QIcon，icon_pixmap 返回 QPixmap，必须包装一层。
             t._icon_name = ic
             t._icon_off = QIcon(icon_pixmap(ic, 18))
@@ -3603,7 +3606,12 @@ class Gallery(QWidget):
         root.addWidget(self.titlebar)
         root.addWidget(self.stage)
         root.addWidget(self.bar, 1)
-        root.addWidget(self.nav_sep)
+        # 分隔线两端与上方卡片/缩略图对齐：用带 GUTTER 的横向布局包一层，
+        # 不要直接 addWidget（那样横线会顶满窗口左右边缘）。
+        sep_row = QHBoxLayout()
+        sep_row.setContentsMargins(GUTTER, 0, GUTTER, 0)
+        sep_row.addWidget(self.nav_sep)
+        root.addLayout(sep_row)
         root.addLayout(tabs)
 
         # 保存提醒：浅灰圆角条 + 绿色圆形白勾 + 深色文字（对齐用户参考图）
