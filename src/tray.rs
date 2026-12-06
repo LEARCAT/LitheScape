@@ -504,7 +504,7 @@ pub fn spawn_startup_apply(shared: Shared) {
 /// 「登录时」模式：程序启动、收藏列表就绪后切一次收藏壁纸，之后不按计时器轮询。
 pub fn spawn_login_favorite_apply() {
     std::thread::spawn(move || {
-        // 等预览加载器把历史归档建好，和启动切今日壁纸同节奏。
+        // 等预览加载器把历史归档建好，和启动切每日壁纸同节奏。
         std::thread::sleep(std::time::Duration::from_secs(2));
         let cfg = load_fav_slideshow();
         if cfg.enabled && cfg.unit == "login" {
@@ -595,7 +595,35 @@ pub fn spawn_favorite_rotation(shared: Shared) {
         }
         let _guard = shared.busy_guard();
 
-        let pos = if fav_cfg.last_enddate.is_empty() {
+        // 0.2.81：更换方式支持顺序 / 随机 / 保持不变。
+        // keep=保持不变：直接跳过本次轮换，壁纸停留在当前收藏。
+        let prefs = crate::config::load_prefs();
+        if prefs.fav_mode == "keep" {
+            fav_cfg.last_switch = now.to_string();
+            save_fav_slideshow(&fav_cfg);
+            continue;
+        }
+        let pos = if prefs.fav_mode == "random" {
+            // 随机：排除当前张，避免"随机"结果和上一张相同（多张时）。
+            let cur = favorites
+                .iter()
+                .position(|h| h.meta.enddate == fav_cfg.last_enddate);
+            if favorites.len() <= 1 {
+                0
+            } else {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                let seed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as usize)
+                    .unwrap_or(0)
+                    ^ (now as usize);
+                let mut p = seed % favorites.len();
+                if Some(p) == cur {
+                    p = (p + 1) % favorites.len();
+                }
+                p
+            }
+        } else if fav_cfg.last_enddate.is_empty() {
             0
         } else {
             favorites

@@ -57,6 +57,14 @@ if [ -d "$SRC_ROOT/src/fonts" ]; then
     chmod 644 deb/usr/share/fonts/truetype/lithescape/*.ttf
 fi
 
+# Lucide 开源图标（0.2.81）：随包安装，Qt 画廊从该目录加载。
+if [ -d "$SRC_ROOT/src/icons" ]; then
+    mkdir -p deb/usr/share/lithescape/icons
+    cp "$SRC_ROOT"/src/icons/*.png deb/usr/share/lithescape/icons/
+    chmod 755 deb/usr/share/lithescape/icons
+    chmod 644 deb/usr/share/lithescape/icons/*.png
+fi
+
 # 同步 control 的版本号（保留其余字段不变）
 sed -i "s/^Version:.*/Version: $VERSION/" deb/DEBIAN/control
 

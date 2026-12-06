@@ -709,9 +709,24 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         if c.lat != 0.0 || c.lon != 0.0 {
             crate::weather::refresh();
         }
-        // 通知浮层重载配置/尺寸/显隐（进程在则立即生效）
+        // 通知浮层重载配置/尺寸/显隐（进程在则立即生效）。
+        // 「城市定位」重新开启时坐标被清零，旧实现只等下次启动才回填，
+        // 用户看到开关开了但城市还是空的。这里后台补一次 IP 定位，
+        // 定位完成后再通知浮层刷新，HTTP 请求本身不被网络阻塞。
         let cmd = format!("weathercfg\t{}\t{}\t{}\n", c.enabled, c.size, c.position);
-        let _ = send_qt_cmd(&cmd);
+        if c.auto_located && c.lat == 0.0 && c.lon == 0.0 {
+            std::thread::spawn(move || {
+                let located = crate::weather::ensure_location();
+                if located.lat != 0.0 || located.lon != 0.0 {
+                    crate::weather::refresh();
+                }
+                let cmd2 = format!("weathercfg\t{}\t{}\t{}\n",
+                                   located.enabled, located.size, located.position);
+                let _ = send_qt_cmd(&cmd2);
+            });
+        } else {
+            let _ = send_qt_cmd(&cmd);
+        }
         let json = serde_json::json!({
             "ok": true,
             "enabled": c.enabled,
@@ -808,6 +823,63 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "application/json; charset=utf-8",
             json.as_bytes(),
         );
+    } else if path == "/prefs" {
+        // 界面偏好（0.2.81 设计稿新增项），前端只读这份。
+        let c = crate::config::load_prefs();
+        let json = serde_json::json!({
+            "wallpaper_source": c.wallpaper_source,
+            "fav_mode": c.fav_mode,
+            "theme_color": c.theme_color,
+            "ui_mode": c.ui_mode,
+            "window_round": c.window_round,
+            "update_notify": c.update_notify,
+            "wallpaper_notify": c.wallpaper_notify,
+            "city_auto": c.city_auto,
+        }).to_string();
+        respond(stream, 200, "application/json; charset=utf-8", json.as_bytes());
+    } else if path == "/prefs/set" {
+        // 写单个偏好字段。白名单避免任意字段写入。
+        let mut c = crate::config::load_prefs();
+        let mut changed = false;
+        for (key, val) in [
+            ("wallpaper_source", c.wallpaper_source.clone()),
+            ("fav_mode", c.fav_mode.clone()),
+            ("theme_color", c.theme_color.clone()),
+            ("ui_mode", c.ui_mode.clone()),
+            ("window_round", c.window_round.clone()),
+        ] {
+            if let Some(v) = query_param(query, key) {
+                if v != val {
+                    match key {
+                        "wallpaper_source" => c.wallpaper_source = v,
+                        "fav_mode" => c.fav_mode = v,
+                        "theme_color" => c.theme_color = v,
+                        "ui_mode" => c.ui_mode = v,
+                        "window_round" => c.window_round = v,
+                        _ => {}
+                    }
+                    changed = true;
+                }
+            }
+        }
+        for (key, field) in [
+            ("update_notify", &mut c.update_notify),
+            ("wallpaper_notify", &mut c.wallpaper_notify),
+            ("city_auto", &mut c.city_auto),
+        ] {
+            if let Some(v) = query_param(query, key) {
+                let b = matches!(v.as_str(), "1" | "true" | "on");
+                if *field != b {
+                    *field = b;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            crate::config::save_prefs(&c);
+        }
+        let json = serde_json::json!({"ok": true}).to_string();
+        respond(stream, 200, "application/json; charset=utf-8", json.as_bytes());
     } else if path == "/dailymode" {
         // 每日壁纸模式开关：开启=每天自动换成必应当天那张；关闭=保持当前选的每日壁纸
         let c = crate::config::load_daily_mode();
@@ -1217,6 +1289,27 @@ mod tests {
     }
 
     #[test]
+    fn prefs_route_returns_all_new_settings() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || handle(&mut server, &shared()));
+        client
+            .write_all(b"GET /prefs HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        worker.join().unwrap();
+        assert!(resp.contains("HTTP/1.1 200 OK"));
+        for key in ["wallpaper_source", "fav_mode", "theme_color", "ui_mode",
+                    "window_round", "update_notify", "wallpaper_notify", "city_auto"] {
+            assert!(resp.contains(&format!("\"{}\"", key)), "缺少字段 {}", key);
+        }
+    }
+
+    #[test]
     fn viewpick_route_returns_both_picks() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1359,9 +1452,34 @@ mod tests {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
         // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
         for marker in [
-            "WIN_W, WIN_H = 400, 497", "THUMB_COLS = 4", "THUMB_GAP = 10",
+            "WIN_W, WIN_H = 440, 540", "THUMB_COLS = 4", "THUMB_GAP = 7",
             "THUMB_ROWS = 3", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
             "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
+            // 0.2.81 后续修复：宽高必须同时达标，且长版权英文部分走马灯。
+            "iw >= expect_w * 0.9 and ih >= expect_h * 0.9",
+            "def _set_sub_text", "def _refresh_sub_text", "def _tick_sub_marquee",
+            // 底栏固定、弹层不误关、缩略图居中、壁纸仓库切页联动。
+            "self.stage.setFixedHeight(227)", "QApplication.activeModalWidget() is not None",
+            "self._view_pick_found", "def _scroll_cur_thumb", "self.switch_view(target)",
+            // 0.2.82：大图左右箭头 + 收藏更换方式联动 + 心形描边视觉等大。
+            "heart_shape(self.hsize + 1)", "def _nav_target", "def _update_nav_enabled",
+            "self.prev.setVisible(show_nav)", "random.randrange(n - 1)",
+            // 0.2.83：箭头去圈、底栏回退、设置页缩略图补加载、下拉圆角、本地图信息。
+            // 0.2.84：底栏恢复透明底蓝字蓝图标、缩略图日期安全解析、
+            // 真实 X11 下拉不再点开即关、收藏页按当前项定位。
+            "t._icon_on = QIcon(icon_pixmap(ic_on, 18))",
+            "QPushButton#tab:checked { color:%s; font-weight:500; }",
+            "def _is_popup_self", "QApplication.topLevelWidgets()",
+            "self._popup = None", "d[:8].isdigit()",
+            // 0.2.85：圆角偏好真正参与绘制、底部分隔线挂窗口级、
+            // 深色主题图标/提示条随主题重染。
+            "QWidget#navsep { background:%s; }", "radius_photo",
+            "QWidget#gallery { background:%s; }", "qt_scrollarea_viewport",
+            "QWidget#settingshost {{ background:{bg}; }}",
+            "def refresh_row_icon", "def tint_pixmap", "icon_pixmap(name, 18, tint)",
+            "def _set_cwc_thumb", "self._set_cwc_thumb(it)", "def wallpaper_date_text",
+            "self._popup.set_owner(self.value_btn)", "def _on_pick(self, item)",
+            "self.input.setFixedWidth(82)", "self.findChildren(QWidget)]",
             "class FovCheck", "class CheckIcon", "class ThumbScrollArea",
             "class AddThumbCard", "def _import_local", "class NativeFileDialog",
             "class StoryButton", "self.photo_story.clicked.connect(self.open_story)",
@@ -1399,6 +1517,12 @@ mod tests {
             // 智能暂停：功能设置页开关，窗口最大化时暂停轮换
             "self.set_pause", "智能暂停", "/smartpause/set?enabled=%d",
             "窗口最大化时暂停壁纸轮换",
+            // 0.2.81 设计稿：分组标题 + 壁纸仓库两态 + 假开关全部接线
+            "class SettingsSection", "self.set_source", "self.set_mode", "self.set_freq",
+            "self.set_city_auto", "self.set_theme_color", "self.set_ui_mode",
+            "self.set_round", "self.set_update_notify", "self.set_wall_notify",
+            "/prefs", "/prefs/set", "_sync_wallpaper_settings_visibility",
+            "_apply_theme_prefs", "QPalette.Highlight", "更换频率", "主题颜色",
             // 时间字体（0.2.76）：功能设置页下拉 + 浮层动态字号 + 内置字体注册
             "class SettingsFontRow", "self.set_time_font", "def _apply_time_font",
             "time_font_meta", "register_time_fonts", "/weathercfg/set?time_font=",
@@ -1410,7 +1534,12 @@ mod tests {
                 "七日行已改为跳腾讯天气，不应再保留 MSN 跳转");
         assert!(!QT_GALLERY_SCRIPT.contains("self.list = QListWidget()"),
                 "城市搜索弹窗已改自绘圆角窗口，不应再用裸 QListWidget 弹窗");
-        assert!(!QT_GALLERY_SCRIPT.contains("setMask(QRegion"),
+        // 主窗口自身用 setMask 跟随「窗口圆角」偏好；城市弹层仍需自绘圆角，
+        // 不能退回 setMask（deepin 会在四角露方角）。只看弹层类那段代码。
+        let popup_start = QT_GALLERY_SCRIPT.find("class CityListPopup").unwrap();
+        let popup_end = QT_GALLERY_SCRIPT.find("class RoundedCombo").unwrap();
+        let popup = &QT_GALLERY_SCRIPT[popup_start..popup_end];
+        assert!(!popup.contains("setMask(QRegion"),
                 "城市搜索弹窗不应再依赖窗口遮罩裁圆角（deepin 会露方角）");
         assert!(!QT_GALLERY_SCRIPT.contains("QPushButton(\"图片故事\")"),
                 "底部「图片故事」文字按钮应已移除");
@@ -1635,7 +1764,7 @@ mod tests {
     #[test]
     fn minimal_hides_and_ignores_content_toggles() {
         let qt = include_str!("gallery_qt.py");
-        assert!(qt.contains("show_weather = True"),
+        assert!(qt.contains("极致简约固定显示日期与天气"),
                 "极致简约必须固定显示天气，不受 show_weather 开关影响");
         assert!(qt.contains("self.m3_sep.setVisible(True)") &&
                 qt.contains("self.m3_right.setVisible(True)"),
@@ -1699,8 +1828,10 @@ mod tests {
                 "上下位置下拉必须支持滚轮，且上滚对应上移");
         assert!(qt.contains("\"时间字号\", \"当前字体的数字大小\", scale_opts, cur_scale, c, wheel=True"));
         assert!(qt.contains("def wheelEvent(self, e):"));
-        assert!(qt.contains("if cb is not None and (obj is self or self.isAncestorOf(obj)):"),
+        assert!(qt.contains("if cb is not None and _is_descendant(self, obj):"),
                 "弹层内滚轮必须转给宿主下拉，不能滚动菜单");
+        // isAncestorOf 只接受 QWidget；QWindow 需安全过滤，否则异常打断事件处理。
+        assert!(qt.contains("def _is_descendant(parent, obj):"));
     }
 
     #[test]
@@ -1805,13 +1936,20 @@ mod tests {
         // 自绘圆角弹层补上 Qt.Popup 自带的「点外面收起」行为。
         assert!(qt.contains("app.installEventFilter(self)"));
         assert!(qt.contains("def eventFilter(self, obj, e):"));
-        assert!(qt.contains("elif t in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):"));
+        // 0.2.84：只在 press 时判外部点击，避免 X11 下 release 错位误关；
+        // 事件目标可能是 QWindow，需用 _is_popup_self 兼容。
+        assert!(qt.contains("elif t == QEvent.MouseButtonPress:"));
+        assert!(qt.contains("if _is_popup_self(self, obj):"));
         assert!(qt.contains("self._popup.set_owner(self)"));
         assert!(qt.contains("self.list.set_owner(self.input)"));
         // 字体/字号/位置三个下拉与城市定位输入框同宽 110px。
         assert_eq!(qt.matches("self.combo.setFixedSize(110, 28)").count(), 2,
-                   "字体行与通用下拉行都应是 110px");
-        assert!(qt.contains("self.input.setFixedWidth(110)"));
+                   "字体行与通用下拉行都应是 110px 宽、28px 高（38px 设置行）");
+        assert!(qt.contains("class RightAlignDelegate"), "设置值应统一右对齐");
+        assert!(qt.contains("self.nav_sep.setObjectName(\"navsep\")"),
+                "底部导航上方应有分隔线");
+        // 0.2.83：城市输入框收窄到 82px，与右侧值区/时间下拉协调。
+        assert!(qt.contains("self.input.setFixedWidth(82)"));
     }
 
     #[test]
@@ -1981,6 +2119,18 @@ mod tests {
         let open = &src[open_start..];
         assert!(open.contains("0..200"),
                 "首次冷启动等待窗口须足够长（原 1.5s 太短）");
+    }
+
+    #[test]
+    fn weathercfg_auto_locate_reloads_overlay() {
+        // 「城市定位」开启时必须立刻补做 IP 定位并通知浮层，
+        // 不能只写 auto_located=1 等下次启动才回填（用户看到没生效）。
+        let src = include_str!("gallery.rs");
+        let start = src.find("path == \"/weathercfg/set\"").unwrap();
+        let end = src.find("path == \"/smartpause\"").unwrap();
+        let route = &src[start..end];
+        assert!(route.contains("crate::weather::ensure_location()"));
+        assert!(route.contains("cmd2 = format!(\"weathercfg"));
     }
 
     #[test]

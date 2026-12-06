@@ -313,7 +313,12 @@ async fn main() -> zbus::Result<()> {
     {
         let port = shared.gallery_port.lock().map(|p| *p).unwrap_or(0);
         std::thread::spawn(move || {
-            let cfg = weather::ensure_location();
+            // 0.2.81：城市定位开关关闭后不再 IP 自动定位，保留用户手动选择的城市。
+            let cfg = if config::load_prefs().city_auto {
+                weather::ensure_location()
+            } else {
+                config::load_weather()
+            };
             if cfg.enabled && port != 0 {
                 crate::gallery::open_weather(port);
             }
@@ -321,7 +326,7 @@ async fn main() -> zbus::Result<()> {
     }
 
     tray::spawn_preview_loader(shared.clone());
-    // 启动即切今日壁纸（后台线程，不阻塞托盘）
+    // 启动即切每日壁纸（后台线程，不阻塞托盘）
     tray::spawn_startup_apply(shared.clone());
     tray::spawn_periodic(shared.clone());
     tray::spawn_favorite_rotation(shared.clone());

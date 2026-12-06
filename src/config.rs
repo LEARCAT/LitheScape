@@ -464,6 +464,56 @@ pub fn save_smart_pause(cfg: &SmartPause) {
     save_json(&smart_pause_path(), cfg);
 }
 
+/// 界面偏好（0.2.81 设计稿新增项）：与业务配置分开存放，避免改动旧结构引发回归。
+/// 全部字段带默认值，老用户升级后首次读取即为"跟随系统 / 全部开启"的稳妥状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// 壁纸仓库：daily=每日壁纸（每日自动换） / favorite=我的收藏（轮播设置生效）
+    pub wallpaper_source: String,
+    /// 收藏轮播方式：order=顺序 / random=随机 / keep=保持不变
+    pub fav_mode: String,
+    /// 主题颜色：system=跟随系统 / blue / teal / violet / amber / rose / slate
+    pub theme_color: String,
+    /// 界面模式：system / light / dark
+    pub ui_mode: String,
+    /// 窗口圆角：system / soft / square
+    pub window_round: String,
+    /// 更新通知开关
+    pub update_notify: bool,
+    /// 壁纸更换通知开关
+    pub wallpaper_notify: bool,
+    /// 城市定位开关：true=自动定位 / false=手动搜索
+    pub city_auto: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            wallpaper_source: "daily".into(),
+            fav_mode: "order".into(),
+            theme_color: "system".into(),
+            ui_mode: "system".into(),
+            window_round: "system".into(),
+            update_notify: true,
+            wallpaper_notify: true,
+            city_auto: true,
+        }
+    }
+}
+
+pub fn prefs_path() -> PathBuf {
+    home_dir().join(".local/state/lithescape/prefs.json")
+}
+
+pub fn load_prefs() -> Prefs {
+    load_json(&prefs_path())
+}
+
+pub fn save_prefs(cfg: &Prefs) {
+    save_json(&prefs_path(), cfg);
+}
+
 /// 切换收藏状态，返回切换后是否已收藏
 pub fn toggle_favorite(item: HistoryItem) -> bool {
     let mut all = load_favorites();
