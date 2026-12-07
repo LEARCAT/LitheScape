@@ -125,9 +125,9 @@ DARK = {
     "addcard": "#596672", "addcard_fill": "#22272e",
 }
 
-# 设计稿规格（0.2.81）：窗口 440×540，缩略图四列三行。
+# 当前规格（0.2.89）：窗口 360×525，缩略图四列四行正好铺满。
 # 标题栏 32 + 大图(stage 自适应) + 底部栏(缩略图/设置区)，三段导航 56px 内嵌在底部栏。
-WIN_W, WIN_H = 440, 540
+WIN_W, WIN_H = 360, 525
 NAV_H = 56
 # 天气卡片时间字体（0.2.76）。用具名字段代替裸元组：此前按位置解包 5 字段时
 # 一旦字段数变动就抛 ValueError 让 Qt 脚本退出（用户看到画廊和浮层一起消失）。
@@ -376,12 +376,12 @@ GUTTER = 14
 # 与 GUTTER 分开：大图按宽度铺满 412，高度吃满 stage 剩余的约 212，
 # 不能再四边同用 GUTTER=14，否则大图会缩到 412×194。
 BIG_PAD_V = 5
-# 缩略图网格：每行固定 4 张、固定显示 3 行。
+# 缩略图网格：每行固定 4 张、固定显示 4 行（0.2.89 由 3 行增至 4 行）。
 # 间距 8px：4 列平分可用宽后正好铺满（440 宽时 4×97+3×8=412，
 # 360 宽时 4×77+3×8=332），左右留白严格相等，不再把取整余数堆到右侧。
 THUMB_GAP = 8
 THUMB_COLS = 4
-THUMB_ROWS = 3
+THUMB_ROWS = 4
 # 桌面天气卡片宽度：城市定位框与之同宽（用户要求右侧/上侧距离一致）
 WX_CARD_W = 310
 # 只给视口前后各一行预加载缩略图：收藏上百张时不再一次性读几百 MB 原图。
@@ -468,6 +468,23 @@ def heart_shape(size):
     p.lineTo(12 * s, 21.35 * s)
     p.closeSubpath()
     return p
+
+
+def system_window_radius():
+    """读取 deepin 系统窗口圆角半径（dtk-window-radius），异常回退 8。
+
+    0.2.89：用户要求面板四角「用系统本身的圆角」。deepin 控制中心把系统
+    窗口圆角存在 org.deepin.xsettings dtk-window-radius（本机为 8）；非 deepin
+    环境或 gsettings 不可用时回退 8，保持与系统观感一致。
+    """
+    try:
+        out = subprocess.check_output(
+            ["gsettings", "get", "org.deepin.xsettings", "dtk-window-radius"],
+            stderr=subprocess.DEVNULL, timeout=1).decode("utf-8", "ignore").strip()
+        r = int(out)
+        return r if 0 <= r <= 32 else 8
+    except Exception:
+        return 8
 
 
 def rounded_pixmap(pm, radius):
@@ -951,9 +968,20 @@ class ThumbScrollArea(QScrollArea):
             return QPoint(int(pos.x()), int(pos.y()))
         return obj.mapTo(self.viewport(), QPoint(int(pos.x()), int(pos.y())))
 
-    def _scroll_by(self, delta):
+    def _scroll_by(self, delta, snap=True):
         bar = self.verticalScrollBar()
-        if bar.maximum() > 0:
+        if bar.maximum() <= 0:
+            return
+        step = getattr(self, "_snap_step", 0)
+        # 缩略图区按整行滚动：视口高与内容高都对齐到行步进，滚轮/触摸
+        # 无论滚多少像素，落点都吸附到整行，行间距在任何滚动位置都一致。
+        # 拖动（snap=False）保持逐像素跟手，松手前不影响。
+        if step and snap:
+            rows = max(1, int(round(abs(delta) / float(step))))
+            base = int(round(bar.value() / float(step))) * step
+            target = base + (rows * step if delta > 0 else -rows * step)
+            bar.setValue(max(0, min(int(target), bar.maximum())))
+        else:
             bar.setValue(bar.value() - int(delta))
 
     @staticmethod
@@ -992,7 +1020,7 @@ class ThumbScrollArea(QScrollArea):
                 if abs(dy) > 3:
                     self._dragging = True
                 if self._dragging:
-                    self._scroll_by(dy)
+                    self._scroll_by(dy, snap=False)  # 拖动逐像素跟手，不做整行吸附
                     self._press_pos = pos
                     return True  # 拖动中不再传给卡片
             if t == QEvent.MouseButtonRelease and self._press_pos is not None:
@@ -3587,8 +3615,10 @@ class Gallery(QWidget):
         self.thumb_host.setObjectName("thumbhost")
         self.thumb_host.setAttribute(Qt.WA_StyledBackground, True)
         # 缩略图改为两排网格：每排固定 4 张，纵向滚动（滚轮/拖动/触摸均已改纵向）。
+        # 底部留 6px：让内容高 = 行数×行步进 + 6，配合视口 4 行高，滚动条
+        # maximum 恒为行步进的整数倍，滚轮整行吸附后任意位置行间距都一致。
         self.thumb_layout = QGridLayout(self.thumb_host)
-        self.thumb_layout.setContentsMargins(0, 0, 0, 0)
+        self.thumb_layout.setContentsMargins(0, 0, 0, 6)
         self.thumb_layout.setSpacing(THUMB_GAP)
         self.thumb_area.setWidget(self.thumb_host)
         # 初始就固定高度，与设置区一致：否则首次 _render 在 show() 之前跑，
@@ -3598,6 +3628,8 @@ class Gallery(QWidget):
         self._init_th = int(_tw * 9 / 16)
         self.bar_content_h = self._init_th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6
         self.thumb_area.setFixedHeight(self.bar_content_h)
+        # 滚轮按整行吸附的步进（= 卡片高 + 行间距）；拖动仍走逐像素跟手。
+        self.thumb_area._snap_step = self._init_th + THUMB_GAP
         # 滚动到新行时再提交那一行的加载任务，避免收藏多时一次性压满磁盘。
         self.thumb_area.verticalScrollBar().valueChanged.connect(self._ensure_thumb_tasks)
 
@@ -3646,6 +3678,8 @@ class Gallery(QWidget):
         ctext.setSpacing(4)
         self.cwc_name = QLabel("")
         self.cwc_name.setObjectName("cwcname")
+        # 横向占满文字列，宽度不随名字长短变化；长名靠缩小字号完整显示。
+        self.cwc_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.cwc_meta = QLabel("")
         self.cwc_meta.setObjectName("cwcmeta")
         ctext.addWidget(self.cwc_name)
@@ -3675,7 +3709,9 @@ class Gallery(QWidget):
 
         # 大图舞台固定高度：以前它跟 bar 抢 stretch，切页瞬间会被压到 59px，
         # 造成大图塌成细带 + 叠字越界；固定后任何时刻 _set_photo 都拿到正确尺寸。
-        self.stage.setFixedHeight(227)
+        # 0.2.89：大图改为 16:9 完整显示（KeepAspectRatio），stage 227→197，
+        # 卡片框 332×187 正好贴合 16:9 图片，上下不再留白；省出的 30px 给缩略图第 4 行。
+        self.stage.setFixedHeight(197)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -3729,45 +3765,31 @@ class Gallery(QWidget):
             c["accent"] = accent_override[0]
             c["accent2"] = accent_override[1]
         # 0.2.87：视觉圆角按区域固定，不再随「窗口圆角」选项漂移：
-        #   面板四角   = 小圆角档 2px（系统对无框窗口强制保留的最小圆角）
+        #   面板四角   = 系统窗口圆角（dtk-window-radius，deepin 默认 8px）
         #   壁纸页内部 = 柔和档：大图 10px / 缩略图 4px
         #   设置页内部 = 跟随系统档：卡片 9px / 控件 6px / 弹层 10px
         # 设置项仍保存并显示用户选择，但只作为偏好记录，不再改变这三处视觉。
-        for key, val in (("radius", 2),
+        for key, val in (("radius", system_window_radius()),
                          ("radius_photo", 10), ("radius_thumb", 4),
                          ("radius_card", 9), ("radius_ctrl", 6),
                          ("radius_popup", 10)):
             c[key] = val
         self.c = c
-        # 无框窗口自身也要跟随圆角偏好；固定尺寸下 setMask 一次即可。
-        # 毛刺根因：旧版用 QPainterPath.toFillPolygon().toPolygon() 把圆弧
-        # 近似成折线，QRegion 只在折线顶点处转弯，放大后四角呈锯齿。
-        # 改为先用 QPainter 抗锯齿把圆角矩形画到 1bit QBitmap，再作遮罩：
-        # 每个像素单独判定，边缘随圆弧自然过渡，无折线毛刺。
-        try:
-            if c["radius"] > 0:
-                bm = QBitmap(self.width(), self.height())
-                bm.fill(Qt.color0)
-                p = QPainter(bm)
-                p.setRenderHint(QPainter.Antialiasing)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(Qt.color1))
-                p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()),
-                                  c["radius"], c["radius"])
-                p.end()
-                self.setMask(QRegion(bm))
-            else:
-                self.clearMask()
-        except Exception:
-            pass
+        # 0.2.89：面板四角改用系统圆角 + 抗锯齿自绘，不再用 setMask。
+        # setMask 走 1bit QBitmap 二值遮罩：圆弧边缘被量化成 0/1，放大后
+        # 四角呈阶梯毛刺，且大半径毛刺更明显。改为窗口整体透明 +
+        # paintEvent 里用 QPainter(Antialiasing) 画真实圆角底，边缘带 alpha
+        # 过渡；弹层 CityListPopup 早已用同一方案，deepin 下无白角残留。
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
         # 底部导航在根布局里（三页共用一条固定栏），不属于 bar，样式必须挂在
         # 窗口级才能命中 #tab；否则会退回 Qt 默认灰底方按钮。
         self.setObjectName("gallery")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet("""
-            /* 三段导航直接排在根布局里，没有容器 widget；根背景必须是主题色，
-               否则深色模式下底部整条仍是 Qt 默认的浅灰。 */
-            QWidget#gallery { background:%s; }
+            /* 0.2.89：根背景透明，四角主题色底由 paintEvent 抗锯齿自绘；
+               若在此画矩形 bg，会盖住圆角外透明区、又露出方角。 */
+            QWidget#gallery { background:transparent; }
             QPushButton#tab {
                 background:transparent; color:%s; border:1px solid transparent;
                 border-radius:%dpx; padding:0px 10px 10px 10px; font-size:13px;
@@ -3778,11 +3800,11 @@ class Gallery(QWidget):
             /* 横线在根布局里、是 #bar 的兄弟节点，挂在 #bar 上永远不命中。
                必须放在窗口级样式表，浅/深主题都能看到。 */
             QWidget#navsep { background:%s; }
-        """ % (c["bg"], c["muted"], c["radius_ctrl"], c["text"], c["accent"],
+        """ % (c["muted"], c["radius_ctrl"], c["text"], c["accent"],
                c.get("border_strong", c["border"])))
         self.titlebar.setStyleSheet("""
             QWidget#titlebar {{
-                background:{bg}; border-bottom:0;
+                background:transparent; border-bottom:0;
             }}
             QLabel#wintitle {{
                 color:{text}; font-size:17px; font-weight:600;
@@ -3849,7 +3871,7 @@ class Gallery(QWidget):
             }}
             QScrollArea#thumbs {{ background:{bg}; border:0; }}
             /* 设置页顶部紧凑壁纸卡：白底圆角，壁纸名强调色粗体，副信息次要灰 */
-            QWidget#curwallcard {{ background:{surface}; border:0;
+            QWidget#curwallcard {{ background:{surface}; border:1px solid {border_soft};
                 border-radius:{radius_card}px; }}
             QLabel#cwcname {{ color:{text}; font-size:13px; font-weight:600;
                 background:transparent; }}
@@ -4023,7 +4045,7 @@ class Gallery(QWidget):
             favcfg = {}
         self._prefs = prefs
         self.set_source = SettingsSegment(
-            "壁纸仓库", "每日壁纸 / 我的收藏",
+            "壁纸图库", "每日壁纸 / 我的收藏",
             [("daily", "每日壁纸"), ("favorite", "我的收藏")],
             prefs.get("wallpaper_source", "daily"), c)
         self.set_source.changed.connect(self._on_source_change)
@@ -4578,7 +4600,9 @@ class Gallery(QWidget):
             self.photo_fav.set_on(bool(it.get("f")))
             self._set_photo_from_item(it)
             # 紧凑壁纸卡：左侧缩略图 + 右侧壁纸名（强调色）/ 更换信息 · 分辨率。
+            # 名称过长时缩字号完整显示，不做走马灯；下一轮布局后按实际宽度校准。
             self.cwc_name.setText(it.get("t", ""))
+            QTimer.singleShot(0, self._fit_cwc_name)
             # 卡片副信息不需要具体日期：本地壁纸 d 是 local_<毫秒>，
             # 早期按 YYYYMMDD 切片会抛 ValueError 中断整段渲染（缩略图空白），
             # 这里直接按 is_local 分支，不再解析日期。
@@ -4755,7 +4779,7 @@ class Gallery(QWidget):
     def _render_thumbs(self):
         self._clear_thumbs()
         v = self.visible()
-        # 每行固定 4 张，宽度按 4 列平分可用宽度；缩略图固定三行，纵向滚动。
+        # 每行固定 4 张，宽度按 4 列平分可用宽度；缩略图固定四行，纵向滚动。
         # 宽度用稳定常量，不用未布局的 viewport（见 _thumb_avail_width）。
         avail = self._thumb_avail_width()
         tw = max(48, int((avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
@@ -4763,7 +4787,7 @@ class Gallery(QWidget):
         self.thumb_w = tw
         self.thumb_h = th
         self.thumb_load_w = max(96, tw * 2)   # 后台按 2 倍分辨率加载，视觉无损
-        # 三行内容固定高，与设置区严格一致；内容超出时纵向滚动。
+        # 四行内容固定高，与设置区严格一致；内容超出时纵向滚动。
         self.thumb_area.setFixedHeight(getattr(self, "bar_content_h",
                                                 th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6))
         cards = []
@@ -4849,6 +4873,13 @@ class Gallery(QWidget):
             self._set_cwc_thumb(self._cwc_item, pm)
 
     def _scroll_cur_thumb(self):
+        """让当前壁纸所在行进入视口：已可见就不动，否则按整行最小滚动。
+
+        0.2.89：原来每次重绘都把当前行滚到视口正中；点缩略图设壁纸时
+        那张卡本来就在眼前，却会突然跳一下。现在先判断是否完整可见——
+        点击场景必然可见，直接 return；只有切标签/翻页导致当前行跑出
+        视口时才滚动，且滚动量恒为行高整数倍，不会露出被切掉半行的卡。
+        """
         bar = self.thumb_area.verticalScrollBar()
         # 以「当前显示的壁纸」为准定位：收藏页常常只收藏、没在收藏视图里
         # 点过「设为壁纸」，后端 fav_pick 仍是 -1；旧逻辑据此把它当成未设置，
@@ -4857,12 +4888,18 @@ class Gallery(QWidget):
         if not (0 <= self.cur < len(self.thumb_cards)):
             bar.setValue(0)
             return
-        # 把当前壁纸所在那一行滚到视口中央，切标签后第一眼就能看到它。
-        row = self.cur // THUMB_COLS
         row_h = max(1, self.thumb_h + THUMB_GAP)
+        row = self.cur // THUMB_COLS
+        first = int(bar.value() // row_h)
+        # 视口高度不是行高整数倍（底部留了 6px），用 ceil 才是能完整
+        # 看到的行数：4 行内容 196px < 视口 202px，末行不会被切掉。
         view_h = self.thumb_area.viewport().height()
-        target = row * row_h - max(0, (view_h - row_h) // 2)
-        bar.setValue(max(0, min(int(target), bar.maximum())))
+        rows_in_view = max(1, (view_h + row_h - 1) // row_h)
+        if first <= row < first + rows_in_view:
+            return   # 已经能看到：保持原位，点缩略图设壁纸不跳动
+        # 只滚到「刚好能看到」：在上方就让它当第一行，在下方就当最后一行。
+        target = row if row < first else row - rows_in_view + 1
+        bar.setValue(max(0, min(int(target * row_h), bar.maximum())))
 
     def _on_thumb_click(self, k):
         if 0 <= k < len(self.visible()):
@@ -4944,20 +4981,13 @@ class Gallery(QWidget):
         if self.stage.layout() is not None:
             self.stage.layout().activate()
         st = self.stage.size()
-        # 设计稿 0.2.81：大图是 412×212 的宽幅横卡（左右各留 14、上下各留 5），
-        # 不是 16:9 完整图。必须按「宽度铺满 + 纵向裁切」(ByExpanding) 缩放，
-        # 否则 16:9 原图会被 stage 高度卡住缩成 359×202，左右留出 40px 空白，
-        # 与设计稿差一大截。图片上下被裁掉一点是可接受的（横幅卡本就如此）。
+        # 0.2.89：大图改为 16:9 完整显示（不再裁切源图）。卡片框 332×187，
+        # 16:9 源图按宽度铺满 → 332×187（332×9/16=186.75→187），正好贴满无留白；
+        # _place_nav 会把图片在 stage 里居中。
         target_w = max(1, st.width() - 2 * GUTTER)
         target_h = max(1, st.height() - 2 * BIG_PAD_V)
         scaled = pm.scaled(target_w, target_h,
-                           Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        # ByExpanding 只保证短边铺满，长边可能超出；居中裁到目标尺寸，
-        # 让 _img_rect 精确等于卡片外框，叠字/圆角/渐变都贴边。
-        if scaled.width() > target_w or scaled.height() > target_h:
-            scaled = scaled.copy((scaled.width() - target_w) // 2,
-                                 (scaled.height() - target_h) // 2,
-                                 target_w, target_h)
+                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
         # 0.2.81 设计稿：大图卡圆角 14 + 底部约 76px 轻黑渐变，用于托住白色叠字。
         # 顺序必须是「先渐变、后圆角」：早期先 rounded_pixmap 再在原图上 fillRect，
         # 渐变会把四角刚刚裁掉的透明区重新填成半透明黑，左下/右下出现方块缺口。
@@ -5102,6 +5132,30 @@ class Gallery(QWidget):
         self._sub_offset += 1
         self._refresh_sub_text()
 
+    # ---------- 设置页紧凑卡名称字体自适应 ----------
+    def _fit_cwc_name(self):
+        """长名称逐级缩小字号，保证在卡片宽度内完整显示（不裁切、不滚动）。
+
+        QSS 基准 13px（见 QLabel#cwcname）；内联样式只覆盖 font-size，
+        颜色/字重仍走主题样式。label 横向已设 Expanding，宽度恒定，
+        缩字号不会反过来把文字列压窄。
+        """
+        self.cwc_name.setStyleSheet("")
+        text = self.cwc_name.text()
+        if not text:
+            return
+        avail = max(24, self.cwc_name.width())
+        base = 13   # 与 QSS 的 QLabel#cwcname font-size 保持一致
+        for size in range(base, 9, -1):
+            f = QFont(self.cwc_name.font())
+            f.setPixelSize(size)
+            if QFontMetricsF(f).width(text) <= avail:
+                if size != base:
+                    self.cwc_name.setStyleSheet("font-size:%dpx;" % size)
+                return
+        # 极端长名兜底：9px 也不能保证全放下，但不让它无限缩到看不清。
+        self.cwc_name.setStyleSheet("font-size:9px;")
+
     def _relayout_thumbs(self):
         v = self.visible()
         if not v or not self.thumb_cards:
@@ -5167,6 +5221,20 @@ class Gallery(QWidget):
             # label 上：stage 尺寸刚恢复，按新尺寸重新摆放，避免大图空白/错位。
             pm = self.photo.pixmap()
             self._set_photo(pm, None)
+
+    def paintEvent(self, e):
+        """自绘窗口四角圆角底：抗锯齿边缘，替代 setMask 二值遮罩的毛刺。
+
+        只画根背景（主题色 bg），子控件各自透明叠在上面；四角超出圆角的
+        区域保持透明，窗口形状由系统按透明像素呈现，边缘平滑无阶梯。
+        """
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        path = QPainterPath()
+        r = self.c.get("radius", 8)
+        path.addRoundedRect(QRectF(0, 0, self.width(), self.height()), r, r)
+        p.fillPath(path, QBrush(QColor(self.c["bg"])))
+        p.end()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

@@ -1467,15 +1467,28 @@ mod tests {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
         // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
         for marker in [
-            "WIN_W, WIN_H = 440, 540", "THUMB_COLS = 4", "THUMB_GAP = 8",
-            "THUMB_ROWS = 3", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
+            "WIN_W, WIN_H = 360, 525", "THUMB_COLS = 4", "THUMB_GAP = 8",
+            "THUMB_ROWS = 4", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
             "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
+            // 0.2.89 后续：缩略图滚动按整行吸附，内容底部留 6px 让 max 对齐行步进。
+            "def _scroll_by(self, delta, snap=True)", "self.thumb_area._snap_step = self._init_th + THUMB_GAP",
+            "self.thumb_layout.setContentsMargins(0, 0, 0, 6)",
             // 0.2.81 后续修复：宽高必须同时达标，且长版权英文部分走马灯。
             "iw >= expect_w * 0.9 and ih >= expect_h * 0.9",
             "def _set_sub_text", "def _refresh_sub_text", "def _tick_sub_marquee",
-            // 底栏固定、弹层不误关、缩略图居中、壁纸仓库切页联动。
-            "self.stage.setFixedHeight(227)", "QApplication.activeModalWidget() is not None",
+            // 底栏固定、弹层不误关、缩略图定位、壁纸图库切页联动。
+            "self.stage.setFixedHeight(197)", "QApplication.activeModalWidget() is not None",
+            // 0.2.89：大图 16:9 完整显示——用 KeepAspectRatio 而非 ByExpanding 裁切。
+            "scaled = pm.scaled(target_w, target_h,\n                           Qt.KeepAspectRatio, Qt.SmoothTransformation)",
             "self._view_pick_found", "def _scroll_cur_thumb", "self.switch_view(target)",
+            // 0.2.89：点缩略图设壁纸不再居中跳动；切标签只按整行滚到刚好可见。
+            "if first <= row < first + rows_in_view:",
+            "target = row if row < first else row - rows_in_view + 1",
+            "\"壁纸图库\", \"每日壁纸 / 我的收藏\"",
+            // 0.2.89：设置页紧凑卡长名称缩字号完整显示，不用走马灯。
+            "def _fit_cwc_name", "QTimer.singleShot(0, self._fit_cwc_name)",
+            "self.cwc_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)",
+            "self.cwc_name.setStyleSheet(\"font-size:%dpx;\" % size)",
             // 0.2.82：大图左右箭头 + 收藏更换方式联动 + 心形描边视觉等大。
             "heart_shape(self.hsize + 1)", "def _nav_target", "def _update_nav_enabled",
             "self.prev.setVisible(show_nav)", "random.randrange(n - 1)",
@@ -1488,13 +1501,18 @@ mod tests {
             // 预览图去阴影，圆角档「直角」改名「小圆角」，窗口遮罩改抗锯齿位图。
             "font-size:13px", "self.title.setFixedHeight(22)", "padding-top:4px",
             // 0.2.87 后续：圆角按区域固定、横线下移到与标题同距、导航文字上提。
-            "for key, val in ((\"radius\", 2),", "bl.addStretch(1)",
+            "for key, val in ((\"radius\", system_window_radius()),", "bl.addStretch(1)",
             "t.setFixedHeight(31)", "padding:0px 10px 10px 10px",
             "min-height:31px", "(\"radius_photo\", 10), (\"radius_thumb\", 4)",
             "self.settings_layout.setContentsMargins(0, 0, 0, 2)",
-            "QPixmap, QBitmap, QImage", "QBitmap(self.width(), self.height())",
-            "p.drawRoundedRect(QRectF(0, 0, self.width(), self.height())",
-            "self.setMask(QRegion(bm))",
+            "QPixmap, QBitmap, QImage",
+            // 0.2.89：面板四角跟随系统圆角 + 抗锯齿自绘，移除 setMask 二值遮罩。
+            "org.deepin.xsettings", "dtk-window-radius", "def system_window_radius",
+            "Qt.WA_TranslucentBackground, True", "Qt.WA_NoSystemBackground, True",
+            "path.addRoundedRect(QRectF(0, 0, self.width(), self.height()), r, r)",
+            "p.fillPath(path, QBrush(QColor(self.c[\"bg\"])))",
+            // 0.2.89：当前壁纸卡背板边线与「壁纸图库」行一致。
+            "QWidget#curwallcard {{ background:{surface}; border:1px solid {border_soft};",
             "def _is_popup_self", "QApplication.topLevelWidgets()",
             "self._popup = None", "d[:8].isdigit()",
             // 0.2.85：圆角偏好真正参与绘制、底部分隔线挂窗口级、
@@ -1503,7 +1521,7 @@ mod tests {
             // 0.2.85 后续修复：分隔线两端按 GUTTER 内缩、导航按钮不吃焦点。
             "sep_row = QHBoxLayout()", "sep_row.setContentsMargins(GUTTER, 0, GUTTER, 0)",
             "t.setFocusPolicy(Qt.NoFocus)",
-            "QWidget#gallery { background:%s; }", "qt_scrollarea_viewport",
+            "QWidget#gallery { background:transparent; }", "qt_scrollarea_viewport",
             "QWidget#settingshost {{ background:{bg}; }}",
             "def refresh_row_icon", "def tint_pixmap", "icon_pixmap(name, 18, tint)",
             "def _set_cwc_thumb", "self._set_cwc_thumb(it)", "def wallpaper_date_text",
