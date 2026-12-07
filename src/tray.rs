@@ -24,6 +24,8 @@ const ID_QUIT: i32 = 9;
 const ID_PREVIEW: i32 = 10; // 壁纸画廊
 const ID_FAVORITES: i32 = 11; // 壁纸收藏
 const ID_SETTINGS: i32 = 12;  // 功能设置
+// 0.2.87：左键点托盘图标走 toggle（开则关、关则开），与菜单「壁纸画廊」区分。
+const ID_TOGGLE: i32 = 13;
 
 /// 一条预览记录
 #[derive(Clone)]
@@ -229,10 +231,11 @@ impl SniItem {
         )
     }
 
-    /// 左键点击托盘 —— 打开壁纸画廊（投递给主循环异步处理，不阻塞 SNI 连接）
+    /// 左键点击托盘 —— 切换壁纸画廊显隐（开则关、关则开）。
+    /// 投递给主循环异步处理，不阻塞 SNI 连接。菜单里的「壁纸画廊」仍是纯打开。
     fn activate(&self, _x: i32, _y: i32) {
         if let Some(tx) = self.click_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(ID_PREVIEW);
+            let _ = tx.send(ID_TOGGLE);
         }
     }
 
@@ -286,11 +289,12 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                 }
             });
         }
-        ID_PREVIEW | ID_FAVORITES | ID_SETTINGS => {
+        ID_TOGGLE | ID_PREVIEW | ID_FAVORITES | ID_SETTINGS => {
             // 「壁纸收藏」菜单固定进收藏；左键点托盘则跟随当前壁纸的设置来源——
             // 收藏里设的就进收藏，全部壁纸里设的就进全部。
             let favorites = id == ID_FAVORITES || crate::config::current_wallpaper_view_is_fav();
             let settings = id == ID_SETTINGS;
+            let toggle = id == ID_TOGGLE;
             let state: State = load_state();
             let label = if settings { "功能设置" }
                         else if id == ID_FAVORITES { "壁纸收藏" }
@@ -319,6 +323,9 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             }
             if settings {
                 crate::gallery::open_settings(port);
+            } else if toggle {
+                // 左键托盘：面板已开则关、未开则开（Qt 端按可见性决定）。
+                crate::gallery::toggle(port, favorites, state.current_index);
             } else {
                 crate::gallery::open(port, favorites, state.current_index);
             }

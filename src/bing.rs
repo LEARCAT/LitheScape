@@ -608,22 +608,7 @@ pub fn open_url(url: &str) {
 }
 
 pub fn notify(title: &str, body: &str) {
-    // 0.2.81：两类通知可分别关闭。按标题归类，避免改动全部调用点。
-    let p = crate::config::load_prefs();
-    let is_update = title.contains("软件更新") || title.contains("检查更新");
-    let is_wallpaper = matches!(
-        title,
-        "壁纸已更新"
-            | "每日壁纸已更新"
-            | "更换失败"
-            | "设置失败"
-            | "收藏轮播失败"
-            | "切换当日壁纸失败"
-            | "启动时设置壁纸失败"
-    );
-    if (is_update && !p.update_notify) || (is_wallpaper && !p.wallpaper_notify) {
-        return;
-    }
+    // 0.2.87：通知开关已从界面与配置中移除，通知恒开启。
     let _ = Command::new("notify-send")
         .args(["-a", "轻格壁纸", "-i", "lithescape", title, body])
         .spawn();
@@ -635,10 +620,7 @@ pub fn notify(title: &str, body: &str) {
 /// 不渲染 value 进度条，调用方现在只用「头（检查中）+ 尾（结果）」两条通知，
 /// percent 参数保留为接口兼容（0/100），不再有逐百分比推送的分支。
 pub fn notify_progress(title: &str, body: &str, percent: u32, replaces_id: u32) -> Option<u32> {
-    // 进度通知只用于软件更新，受更新通知开关控制。
-    if !crate::config::load_prefs().update_notify {
-        return None;
-    }
+    // 0.2.87：更新通知开关已移除，进度通知恒开启。
     let pct = percent.min(100) as i32;
     let hints = format!("{{'value': <int32 {pct}>}}");
     let out = Command::new("gdbus")

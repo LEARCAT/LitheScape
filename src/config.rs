@@ -477,12 +477,6 @@ pub struct Prefs {
     pub theme_color: String,
     /// 界面模式：system / light / dark
     pub ui_mode: String,
-    /// 窗口圆角：system / soft / square
-    pub window_round: String,
-    /// 更新通知开关
-    pub update_notify: bool,
-    /// 壁纸更换通知开关
-    pub wallpaper_notify: bool,
     /// 城市定位开关：true=自动定位 / false=手动搜索
     pub city_auto: bool,
 }
@@ -494,9 +488,6 @@ impl Default for Prefs {
             fav_mode: "order".into(),
             theme_color: "system".into(),
             ui_mode: "system".into(),
-            window_round: "system".into(),
-            update_notify: true,
-            wallpaper_notify: true,
             city_auto: true,
         }
     }

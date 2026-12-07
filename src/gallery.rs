@@ -325,6 +325,29 @@ pub fn open(port: u16, favorites: bool, cur_wall_id: i32) {
 }
 
 
+/// 左键点托盘：面板可见则关闭，否则打开。Qt 端按自身可见性决定，不依赖后端。
+/// 与 open() 的区别：只有控制端口完全无人监听（进程未启动）时才拉起画廊；
+/// 进程在但面板正开着时，只发 toggle 命令让它收起。
+pub fn toggle(port: u16, favorites: bool, cur_wall_id: i32) {
+    let view = if favorites { "fav" } else { "all" };
+    let cmd = format!("toggle\t{view}\t{cur_wall_id}\n");
+    if send_qt_cmd(&cmd) {
+        return;
+    }
+    // 命令没送达：可能是进程没起，也可能正忙；拉起流程与 open 一致。
+    if !spawn_qt_gallery(port) {
+        eprintln!("[warn] 启动 PyQt5 画廊失败（需要 python3 + python3-pyqt5）");
+        return;
+    }
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(25));
+        if send_qt_cmd(&cmd) {
+            return;
+        }
+    }
+    eprintln!("[warn] PyQt5 画廊控制端口未就绪（等待 5s 超时）");
+}
+
 /// 打开画廊「功能设置」视图。
 pub fn open_settings(port: u16) {
     let cmd = "show\tsettings\n";
@@ -831,9 +854,6 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "fav_mode": c.fav_mode,
             "theme_color": c.theme_color,
             "ui_mode": c.ui_mode,
-            "window_round": c.window_round,
-            "update_notify": c.update_notify,
-            "wallpaper_notify": c.wallpaper_notify,
             "city_auto": c.city_auto,
         }).to_string();
         respond(stream, 200, "application/json; charset=utf-8", json.as_bytes());
@@ -846,7 +866,6 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             ("fav_mode", c.fav_mode.clone()),
             ("theme_color", c.theme_color.clone()),
             ("ui_mode", c.ui_mode.clone()),
-            ("window_round", c.window_round.clone()),
         ] {
             if let Some(v) = query_param(query, key) {
                 if v != val {
@@ -855,7 +874,6 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                         "fav_mode" => c.fav_mode = v,
                         "theme_color" => c.theme_color = v,
                         "ui_mode" => c.ui_mode = v,
-                        "window_round" => c.window_round = v,
                         _ => {}
                     }
                     changed = true;
@@ -863,8 +881,6 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             }
         }
         for (key, field) in [
-            ("update_notify", &mut c.update_notify),
-            ("wallpaper_notify", &mut c.wallpaper_notify),
             ("city_auto", &mut c.city_auto),
         ] {
             if let Some(v) = query_param(query, key) {
@@ -1303,8 +1319,7 @@ mod tests {
         client.read_to_string(&mut resp).unwrap();
         worker.join().unwrap();
         assert!(resp.contains("HTTP/1.1 200 OK"));
-        for key in ["wallpaper_source", "fav_mode", "theme_color", "ui_mode",
-                    "window_round", "update_notify", "wallpaper_notify", "city_auto"] {
+        for key in ["wallpaper_source", "fav_mode", "theme_color", "ui_mode", "city_auto"] {
             assert!(resp.contains(&format!("\"{}\"", key)), "缺少字段 {}", key);
         }
     }
@@ -1467,8 +1482,19 @@ mod tests {
             // 0.2.83：箭头去圈、底栏回退、设置页缩略图补加载、下拉圆角、本地图信息。
             // 0.2.84：底栏恢复透明底蓝字蓝图标、缩略图日期安全解析、
             // 真实 X11 下拉不再点开即关、收藏页按当前项定位。
-            "t._icon_on = QIcon(icon_pixmap(ic_on, 18))",
+            "t._icon_on = QIcon(icon_pixmap(ic_on, 20))", "t.setIconSize(QSize(20, 20))",
             "QPushButton#tab:checked { color:%s; font-weight:500; }",
+            // 0.2.86 后续：导航字体/图标略增，标题文字下移，设置区宽度对齐，
+            // 预览图去阴影，圆角档「直角」改名「小圆角」，窗口遮罩改抗锯齿位图。
+            "font-size:13px", "self.title.setFixedHeight(22)", "padding-top:4px",
+            // 0.2.87 后续：圆角按区域固定、横线下移到与标题同距、导航文字上提。
+            "for key, val in ((\"radius\", 2),", "bl.addStretch(1)",
+            "t.setFixedHeight(31)", "padding:0px 10px 10px 10px",
+            "min-height:31px", "(\"radius_photo\", 10), (\"radius_thumb\", 4)",
+            "self.settings_layout.setContentsMargins(0, 0, 0, 2)",
+            "QPixmap, QBitmap, QImage", "QBitmap(self.width(), self.height())",
+            "p.drawRoundedRect(QRectF(0, 0, self.width(), self.height())",
+            "self.setMask(QRegion(bm))",
             "def _is_popup_self", "QApplication.topLevelWidgets()",
             "self._popup = None", "d[:8].isdigit()",
             // 0.2.85：圆角偏好真正参与绘制、底部分隔线挂窗口级、
@@ -1523,7 +1549,6 @@ mod tests {
             // 0.2.81 设计稿：分组标题 + 壁纸仓库两态 + 假开关全部接线
             "class SettingsSection", "self.set_source", "self.set_mode", "self.set_freq",
             "self.set_city_auto", "self.set_theme_color", "self.set_ui_mode",
-            "self.set_round", "self.set_update_notify", "self.set_wall_notify",
             "/prefs", "/prefs/set", "_sync_wallpaper_settings_visibility",
             "_apply_theme_prefs", "QPalette.Highlight", "更换频率", "主题颜色",
             // 时间字体（0.2.76）：功能设置页下拉 + 浮层动态字号 + 内置字体注册
@@ -1533,6 +1558,44 @@ mod tests {
         ] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少脚本标记: {}", marker);
         }
+        // 0.2.87：三项设置已从界面移除，圆角按区域固定、值紧凑贴右、
+        // 缩略图选中框 1px 圆角、壁纸卡名去强调色。
+        for gone in ["self.set_round", "self.set_update_notify", "self.set_wall_notify",
+                     "def _on_window_round_change", "def _on_update_notify_toggle",
+                     "def _on_wallpaper_notify_toggle"] {
+            assert!(!QT_GALLERY_SCRIPT.contains(gone), "已移除的设置项仍在脚本中: {}", gone);
+        }
+        for marker in ["QLabel#cwcname {{ color:{text}",
+                       "QComboBox#setcombo::drop-down",
+                       "self.combo.addItem(\"%s ›\" % label, val)",
+                       "p.drawPath(path)"] {
+            assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少 0.2.87 脚本标记: {}", marker);
+        }
+        // 0.2.87 第二轮：值贴右自适应宽度、切页异步防抖、失焦加速、托盘 toggle。
+        for marker in ["def fit_value_width", "QFontMetricsF(le.font() if le is not None else self.font())",
+                       "def fit_value_width(self, pad=30)",
+                       "\"自动定位\", \"开启自动定位，关闭后手动搜索\"",
+                       "(self.set_city, \"set_city_map\"),",
+                       "(self.set_city_auto, \"set_city\"),",
+                       "class HttpJsonTask", "class HttpJsonSignals",
+                       "self._http_signals.done.connect(self._on_set_wall_done)",
+                       "def _on_set_wall_done", "self._switch_timer.start(16)",
+                       "def _do_switch_view", "grace = 0.6 if not self._ever_shown else 0.06",
+                       "now - self._blur_since < 0.08", "parts[0] == \"toggle\""] {
+            assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少 0.2.87 交互标记: {}", marker);
+        }
+        let tray_src = include_str!("tray.rs");
+        assert!(tray_src.contains("const ID_TOGGLE: i32 = 13"), "托盘缺少 toggle ID");
+        assert!(tray_src.contains("tx.send(ID_TOGGLE)"), "左键托盘应发 toggle");
+        assert!(tray_src.contains("crate::gallery::toggle(port, favorites, state.current_index)"),
+                "托盘左键应调用 toggle");
+        let gallery_src = include_str!("gallery.rs");
+        assert!(gallery_src.contains("pub fn toggle(port: u16, favorites: bool, cur_wall_id: i32)"),
+                "gallery 应提供 toggle 命令");
+        assert!(gallery_src.contains("format!(\"toggle\\t{view}\\t{cur_wall_id}\\n\")"),
+                "toggle 应发 toggle 控制命令");
+        assert!(QT_GALLERY_SCRIPT.contains(
+            "subcontrol-position:right center; width:0px; border:0;"));
         assert!(!QT_GALLERY_SCRIPT.contains("_open_msn("),
                 "七日行已改为跳腾讯天气，不应再保留 MSN 跳转");
         assert!(!QT_GALLERY_SCRIPT.contains("self.list = QListWidget()"),
@@ -1945,9 +2008,12 @@ mod tests {
         assert!(qt.contains("if _is_popup_self(self, obj):"));
         assert!(qt.contains("self._popup.set_owner(self)"));
         assert!(qt.contains("self.list.set_owner(self.input)"));
-        // 字体/字号/位置三个下拉与城市定位输入框同宽 110px。
-        assert_eq!(qt.matches("self.combo.setFixedSize(110, 28)").count(), 2,
-                   "字体行与通用下拉行都应是 110px 宽、28px 高（38px 设置行）");
+        // 0.2.87：下拉宽度按「值 ›」自适应，右边缘贴到行末（用户截图红框反馈）。
+        assert!(qt.contains("def fit_value_width"), "下拉应支持按值自适应宽度");
+        assert!(qt.matches("self.combo.fit_value_width()").count() >= 2,
+                "字体行与通用下拉行都应使用自适应宽度");
+        assert!(!qt.contains("self.combo.setFixedSize(110, 28)"),
+                "不应再固定 110px 宽（否则值文字离右边缘一截）");
         assert!(qt.contains("class RightAlignDelegate"), "设置值应统一右对齐");
         assert!(qt.contains("self.nav_sep.setObjectName(\"navsep\")"),
                 "底部导航上方应有分隔线");
