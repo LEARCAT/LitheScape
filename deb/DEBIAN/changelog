@@ -1,3 +1,9 @@
+lithescape (0.2.88) unstable; urgency=medium
+
+  * 缩略图网格间距由 7px 调整为 8px，四列正好铺满可用宽度，左右留白严格一致。
+
+ -- 轻格壁纸 <lithescape@local>  Mon, 07 Dec 2026 08:58:00 +0800
+
 lithescape (0.2.87) unstable; urgency=medium
 
   * 去掉壁纸预览图下方阴影，画面更干净。

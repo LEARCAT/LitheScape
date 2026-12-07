@@ -1467,7 +1467,7 @@ mod tests {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
         // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
         for marker in [
-            "WIN_W, WIN_H = 440, 540", "THUMB_COLS = 4", "THUMB_GAP = 7",
+            "WIN_W, WIN_H = 440, 540", "THUMB_COLS = 4", "THUMB_GAP = 8",
             "THUMB_ROWS = 3", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
             "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
             // 0.2.81 后续修复：宽高必须同时达标，且长版权英文部分走马灯。
