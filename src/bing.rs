@@ -1,8 +1,8 @@
 //! LitheScape 轻格壁纸：API、下载、壁纸设置
 
 use crate::config::{
-    load_fav_slideshow, load_history, load_state, save_dir, save_fav_slideshow, save_state, Config,
-    HistoryItem, MetaInfo, State,
+    home_dir, load_fav_slideshow, load_history, load_state, save_dir, save_fav_slideshow,
+    save_state, Config, HistoryItem, MetaInfo, State,
 };
 use reqwest::blocking::Client;
 use std::fs;
@@ -349,7 +349,93 @@ pub fn set_wallpaper(path: &Path) -> bool {
             &value,
         ]);
     }
+    if ok {
+        sync_dde_restore_wallpaper(&uri);
+    }
     ok
+}
+
+/// 让 DDE 开机恢复的壁纸与当前壁纸一致。
+///
+/// 根因：DDE 在 ~/.config/dde-appearance/config.json 里按「工作区+显示器」分别
+/// 记录壁纸，而 SetCurrentWorkspaceBackground 只更新当前工作区那一条。开机时
+/// DDE 可能从别的工作区恢复，显示残留的 deepin 默认壁纸，直到本软件启动 1 秒后
+/// 重设当前工作区才变回来。这里做两件事：
+///   1) 把恢复表里已记录的每个「工作区+显示器」组合通过 DBus 设成当前壁纸，
+///      让 DDE 内存状态同步（它自身也会重写 config.json）；
+///   2) 重新读入表，把所有条目（含脏数据、onlyIndex 兜底项）的 uri 统一成当前
+///      壁纸后原子写回——这样无论 DDE 开机按哪一条恢复，拿到的都是上次关机前
+///      那张。
+pub fn sync_dde_restore_wallpaper(uri: &str) {
+    let path = home_dir().join(".config/dde-appearance/config.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return, // 非 deepin / 恢复表尚未生成，跳过
+    };
+
+    // 1) 从恢复表提取已记录的 (工作区, 显示器) 组合，逐个通过 DBus 同步。
+    let mut combos: Vec<(i32, String)> = Vec::new();
+    if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(groups) = root.as_array() {
+            for g in groups {
+                if let Some(infos) = g.get("wallpaperInfo").and_then(|v| v.as_array()) {
+                    for info in infos {
+                        let Some(wp) = info.get("wpIndex").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some((idx_s, mon)) = wp.split_once('+') else { continue };
+                        // 跳过 DBus 超时错误文本之类的脏显示器名（不带空格、长度正常）
+                        if mon.is_empty() || mon.len() > 32 || mon.contains(' ') {
+                            continue;
+                        }
+                        if let Ok(idx) = idx_s.parse::<i32>() {
+                            if !combos.iter().any(|(i, m)| *i == idx && m == mon) {
+                                combos.push((idx, mon.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (idx, mon) in &combos {
+        let _ = cmd(&[
+            "dbus-send",
+            "--session",
+            "--dest=org.deepin.dde.Appearance1",
+            "--type=method_call",
+            "/org/deepin/dde/Appearance1",
+            "org.deepin.dde.Appearance1.SetWorkspaceBackgroundForMonitor",
+            &format!("int32:{idx}"),
+            &format!("string:{mon}"),
+            &format!("string:{uri}"),
+        ]);
+    }
+
+    // 2) DBus 调用会让 DDE 重写 config.json；重新读入后把所有条目的 uri 统一成
+    //    当前壁纸，原子写回，覆盖脏数据与 onlyIndex 兜底项。
+    let raw2 = fs::read_to_string(&path).unwrap_or(raw);
+    let mut root: serde_json::Value = match serde_json::from_str(&raw2) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if let Some(groups) = root.as_array_mut() {
+        for g in groups.iter_mut() {
+            if let Some(infos) = g.get_mut("wallpaperInfo").and_then(|v| v.as_array_mut()) {
+                for info in infos.iter_mut() {
+                    if let Some(obj) = info.as_object_mut() {
+                        obj.insert("uri".to_string(), serde_json::Value::String(uri.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&root) {
+        let tmp = path.with_extension("json.sync.tmp");
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
 }
 
 /// 用户主动设壁纸后，重置收藏轮播的计时基准。
@@ -724,6 +810,27 @@ mod tests {
         let main_src = include_str!("main.rs");
         assert!(main_src.contains("bing::sync_rotation_baseline(&config::load_state().last_date)"),
                 "启动时须按当前实际壁纸对齐轮播基准");
+    }
+
+    #[test]
+    fn dde_restore_table_all_entries_aligned() {
+        // 回归：DDE 开机按 config.json 的「工作区+显示器」分别恢复壁纸，
+        // SetCurrentWorkspaceBackground 只更新当前工作区那一条，导致重启后
+        // 显示残留默认图、软件启动后才变回。同步函数必须把所有组（含 onlyIndex
+        // 兜底与脏显示器名条目）的 uri 全部改成当前壁纸。
+        let src = include_str!("bing.rs");
+        let start = src.find("pub fn sync_dde_restore_wallpaper").unwrap();
+        let sync = &src[start..];
+        assert!(sync.contains("obj.insert(\"uri\".to_string()"),
+                "须把恢复表每条记录的 uri 改成当前壁纸");
+        assert!(sync.contains("g.get_mut(\"wallpaperInfo\")"),
+                "须覆盖 index+monitorName 与 onlyIndex 两组 wallpaperInfo");
+        assert!(sync.contains("fs::rename(&tmp, &path)"),
+                "须原子写回，避免 DDE 读到半截文件");
+        // 所有设壁纸入口都须调用同步
+        let setter = &src[src.find("pub fn set_wallpaper(").unwrap()..start];
+        assert!(setter.contains("if ok {\n        sync_dde_restore_wallpaper(&uri);\n    }"),
+                "set_wallpaper 成功后须同步 DDE 恢复表");
     }
 
     #[test]

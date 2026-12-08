@@ -1467,11 +1467,12 @@ mod tests {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
         // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
         for marker in [
-            "WIN_W, WIN_H = 360, 525", "THUMB_COLS = 4", "THUMB_GAP = 8",
+            "WIN_W, WIN_H = 360, 520", "THUMB_COLS = 4", "THUMB_GAP = 8",
             "THUMB_ROWS = 4", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
             "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
             // 0.2.89 后续：缩略图滚动按整行吸附，内容底部留 6px 让 max 对齐行步进。
-            "def _scroll_by(self, delta, snap=True)", "self.thumb_area._snap_step = self._init_th + THUMB_GAP",
+            "def _scroll_by(self, delta, snap=True)", "target = base - (rows * step if delta > 0 else -rows * step)",
+            "self.thumb_area._snap_step = self._init_th + THUMB_GAP",
             "self.thumb_layout.setContentsMargins(0, 0, 0, 6)",
             // 0.2.81 后续修复：宽高必须同时达标，且长版权英文部分走马灯。
             "iw >= expect_w * 0.9 and ih >= expect_h * 0.9",
@@ -1484,6 +1485,10 @@ mod tests {
             // 0.2.89：点缩略图设壁纸不再居中跳动；切标签只按整行滚到刚好可见。
             "if first <= row < first + rows_in_view:",
             "target = row if row < first else row - rows_in_view + 1",
+            // 0.2.89：面板 520 高，缩略图上下留白用两个等权 spacer 均分。
+            "self._top_bar_spacer = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)",
+            "self._bot_bar_spacer = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)",
+            "self._top_bar_spacer.changeSize(0, 0, QSizePolicy.Minimum, QSizePolicy.Fixed)",
             "\"壁纸图库\", \"每日壁纸 / 我的收藏\"",
             // 0.2.89：设置页紧凑卡长名称缩字号完整显示，不用走马灯。
             "def _fit_cwc_name", "QTimer.singleShot(0, self._fit_cwc_name)",
@@ -1495,13 +1500,18 @@ mod tests {
             // 0.2.83：箭头去圈、底栏回退、设置页缩略图补加载、下拉圆角、本地图信息。
             // 0.2.84：底栏恢复透明底蓝字蓝图标、缩略图日期安全解析、
             // 真实 X11 下拉不再点开即关、收藏页按当前项定位。
-            "t._icon_on = QIcon(icon_pixmap(ic_on, 20))", "t.setIconSize(QSize(20, 20))",
+            "t._icon_on = QIcon(icon_pixmap(ic_on, 20, dy=1))", "t.setIconSize(QSize(20, 20))",
             "QPushButton#tab:checked { color:%s; font-weight:500; }",
+            // 0.2.89：选中导航图标必须按 accent 重染，不能沿用源图的写死蓝色。
+            "t._icon_on_name = ic_on",
+            "on = QIcon(icon_pixmap(on_name, 18, accent, dy=1))",
             // 0.2.86 后续：导航字体/图标略增，标题文字下移，设置区宽度对齐，
             // 预览图去阴影，圆角档「直角」改名「小圆角」，窗口遮罩改抗锯齿位图。
-            "font-size:13px", "self.title.setFixedHeight(22)", "padding-top:4px",
+            // 0.2.89 后续：导航字 13→12，图标墨迹下移 1px 与文字中心对齐。
+            "font-size:12px", "def icon_pixmap(name, size, color=None, dy=0)",
+            "self.title.setFixedHeight(22)", "padding-top:4px",
             // 0.2.87 后续：圆角按区域固定、横线下移到与标题同距、导航文字上提。
-            "for key, val in ((\"radius\", system_window_radius()),", "bl.addStretch(1)",
+            "for key, val in ((\"radius\", system_window_radius()),", "bl.addItem(self._bot_bar_spacer)",
             "t.setFixedHeight(31)", "padding:0px 10px 10px 10px",
             "min-height:31px", "(\"radius_photo\", 10), (\"radius_thumb\", 4)",
             "self.settings_layout.setContentsMargins(0, 0, 0, 2)",
@@ -1523,7 +1533,7 @@ mod tests {
             "t.setFocusPolicy(Qt.NoFocus)",
             "QWidget#gallery { background:transparent; }", "qt_scrollarea_viewport",
             "QWidget#settingshost {{ background:{bg}; }}",
-            "def refresh_row_icon", "def tint_pixmap", "icon_pixmap(name, 18, tint)",
+            "def refresh_row_icon", "def tint_pixmap", "icon_pixmap(name, 18, tint, dy=1)",
             "def _set_cwc_thumb", "self._set_cwc_thumb(it)", "def wallpaper_date_text",
             "self._popup.set_owner(self.value_btn)", "def _on_pick(self, item)",
             "self.input.setFixedWidth(82)", "self.findChildren(QWidget)]",
@@ -1539,6 +1549,12 @@ mod tests {
             "class ThumbLoadTask", "class ThumbLoadSignals", "QThreadPool",
             "def _on_thumb_loaded", "self._thumb_gen", "self._thumb_inflight",
             "def toggle_fav_by_index", "def _save_fov",
+            // 0.2.89：缩略图心形角标只在该卡允许时绘制/响应；每日壁纸仅已收藏显示，
+            // 收藏库整页不显示（列表本身即收藏），避免看不到图标却误触取消收藏。
+            "show_fav = (self.view == \"all\" and fav)",
+            "def __init__(self, pm, active, fav, c, on_click, on_fav, show_fav=True)",
+            "if self.show_fav and hx <= pos.x() <= hx + fs and hy <= pos.y() <= hy + fs:",
+
             "def _days_ago_prefix", "QPushButton(\"每日壁纸\")",
             // 桌面时间天气浮层 + 功能设置页
             "class WeatherOverlay", "class WeatherIcon", "class WeatherDayRow",
@@ -1569,6 +1585,14 @@ mod tests {
             "self.set_city_auto", "self.set_theme_color", "self.set_ui_mode",
             "/prefs", "/prefs/set", "_sync_wallpaper_settings_visibility",
             "_apply_theme_prefs", "QPalette.Highlight", "更换频率", "主题颜色",
+            // 0.2.89：深色=黑白（忽略主题色偏好）、深色不被 /data theme 覆盖、
+            // 导航 hover 图标跟文字一起变色。
+            "c[\"accent\"] = \"#D8DCE3\"", "c[\"accent2\"] = \"#AEB4BF\"",
+            "key = (dark, None if dark else accent)",
+            "self._system_dark = (theme == \"dark\")", "self._apply_theme_prefs()",
+            "hover_color = self.c.get(\"text\")", "def _tab_icon_for(self, tab)",
+            "t._hovered = False", "t.installEventFilter(self)",
+            "hov = QIcon(icon_pixmap(name, 18, hover_color, dy=1))",
             // 时间字体（0.2.76）：功能设置页下拉 + 浮层动态字号 + 内置字体注册
             "class SettingsFontRow", "self.set_time_font", "def _apply_time_font",
             "time_font_meta", "register_time_fonts", "/weathercfg/set?time_font=",
@@ -1592,15 +1616,48 @@ mod tests {
         // 0.2.87 第二轮：值贴右自适应宽度、切页异步防抖、失焦加速、托盘 toggle。
         for marker in ["def fit_value_width", "QFontMetricsF(le.font() if le is not None else self.font())",
                        "def fit_value_width(self, pad=30)",
+                       // 0.2.89 根治：值文字与箭头改为自绘，不再依赖 QStyle 绘制期内缩
+                       // （负 textMargin 在 deepin 实机无效）。两类值控件共用同一绘制函数。
+                       "def paint_value_with_arrow", "class ValueArrowButton",
+                       "_le.setStyleSheet(\"QLineEdit { color:transparent; }\")",
+                       "fm.tightBoundingRect(text)", "def paintEvent(self, e):",
+                       // 0.2.89 重影修复：透明背景控件换值后旧字残留，
+                       // 按钮先铺卡片底色、combo 改不透明背景，并在缩窄时刷父卡。
+                       "p.fillRect(self.rect(), QColor(c.get(\"surface\", \"#ffffff\")))",
+                       "parent.update(old.united(self.geometry()).adjusted(-2, -2, 2, 2))",
+                       "QComboBox#setcombo { background:%s; border:0; ",
+                       // 用户说「重影」实为子像素 AA 彩边；自绘字体必须启用 NoSubpixelAntialias。
+                       "font.setStyleStrategy(font.styleStrategy() | QFont.NoSubpixelAntialias)",
+                       // 下拉行「两个字」真因：原生 lineEdit 文字没被透明样式挡住，
+                       // 与自绘值叠在一起；换成完全不绘制的 lineEdit 子类。
+                       "class _NoPaintLineEdit(QLineEdit):",
+                       "def paintEvent(self, e):\n        pass\n\n\nclass RoundedCombo",
+                       "self.setLineEdit(_le)",
                        "\"自动定位\", \"开启自动定位，关闭后手动搜索\"",
                        "(self.set_city, \"set_city_map\"),",
                        "(self.set_city_auto, \"set_city\"),",
                        "class HttpJsonTask", "class HttpJsonSignals",
                        "self._http_signals.done.connect(self._on_set_wall_done)",
                        "def _on_set_wall_done", "self._switch_timer.start(16)",
+                       // 重复点同一 tab：设互斥防止 uncheck 发黑，切页前强制同步 checked 与图标。
+                       "t.setAutoExclusive(True)",
+                       "for tab, key in ((self.tab_all, \"all\"), (self.tab_fav, \"fav\"),",
+                       "tab.setChecked(key == v)",
                        "def _do_switch_view", "grace = 0.6 if not self._ever_shown else 0.06",
-                       "now - self._blur_since < 0.08", "parts[0] == \"toggle\""] {
+                       "now - self._blur_since < 0.08", "parts[0] == \"toggle\"",
+                       // 0.2.89 优化：农历表/心形/天气图标缩放走缓存，走马灯二分测量，
+                       // 大图幂等短路；删掉不可达的太阳/月亮图标 base64（约 73KB）。
+                       "def _lunar_info_cached", "_LUNAR_TABLE = [",
+                       "@functools.lru_cache(maxsize=32)\ndef heart_shape",
+                       "_WX_SCALED_CACHE = {}", "ck = (name, target)",
+                       "fm.width(shown[:mid]) <= room",
+                       "iw0 >= expect_w0 * 0.9"] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少 0.2.87 交互标记: {}", marker);
+        }
+        // 不可达的太阳/月亮图标 base64 已删除（约 73KB），不应再出现。
+        for gone in ["\"moon\": \"iVBOR", "\"sun\": \"iVBOR",
+                     "\"moon-cloud\": \"iVBOR", "\"sun-cloud\": \"iVBOR"] {
+            assert!(!QT_GALLERY_SCRIPT.contains(gone), "死图标 base64 未删除: {}", gone);
         }
         let tray_src = include_str!("tray.rs");
         assert!(tray_src.contains("const ID_TOGGLE: i32 = 13"), "托盘缺少 toggle ID");
