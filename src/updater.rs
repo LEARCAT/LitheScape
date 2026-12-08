@@ -42,7 +42,7 @@ fn parse_version(s: &str) -> Option<[u64; 3]> {
 }
 
 /// 判断 latest 是否比 current 新。解析失败返回 false（保守）。
-pub fn is_newer(latest: &str, current: &str) -> bool {
+fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
         (Some(a), Some(b)) => a.cmp(&b) == Ordering::Greater,
         _ => false,
@@ -81,9 +81,8 @@ pub struct Release {
     pub notes: String,
 }
 
-/// 从 GitHub Release JSON 的 assets 里取 .deb 下载地址。
-fn json_deb_url(text: &str) -> Option<String> {
-    let root: Value = serde_json::from_str(text).ok()?;
+/// 从已解析的 Release JSON 里取 .deb 下载地址（避免同一文本重复解析）。
+fn json_deb_url_from(root: &Value) -> Option<String> {
     let assets = root.get("assets")?.as_array()?;
     for a in assets {
         let name = a.get("name")?.as_str()?;
@@ -94,6 +93,13 @@ fn json_deb_url(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 从 Release JSON 文本取 .deb 下载地址（保留原签名供测试引用）。
+#[cfg(test)]
+fn json_deb_url(text: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(text).ok()?;
+    json_deb_url_from(&root)
 }
 
 /// 探测最新 Release：对齐 LitheZones —— 两端都查、版本取较高者；
@@ -112,7 +118,7 @@ fn parse_release(text: &str) -> Option<Release> {
     let tag = root.get("tag_name")?.as_str()?;
     Some(Release {
         version: tag.trim_start_matches('v').to_string(),
-        deb_url: json_deb_url(text),
+        deb_url: json_deb_url_from(&root),
         notes: root.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
     })
 }
@@ -142,8 +148,15 @@ fn pick_release(gitee: Option<Release>, github: Option<Release>) -> Option<Relea
 }
 
 fn check_with_status(current: &str) -> CheckOutcome {
-    let github = http_get(&github_latest(), 25).and_then(|t| parse_release(&t));
-    let gitee = http_get(&gitee_latest(), 20).and_then(|t| parse_release(&t));
+    // 两端互不依赖，并行探测后仍按 GitHub → Gitee 的顺序解析/合并，
+    // 保持「平手优先 Gitee、缺附件互补」的语义不变。
+    let (github_text, gitee_text) = std::thread::scope(|s| {
+        let gh = s.spawn(|| http_get(&github_latest(), 25));
+        let gt = s.spawn(|| http_get(&gitee_latest(), 20));
+        (gh.join().ok().flatten(), gt.join().ok().flatten())
+    });
+    let github = github_text.and_then(|t| parse_release(&t));
+    let gitee = gitee_text.and_then(|t| parse_release(&t));
 
     // 远端版本号：优先 Gitee（国内可达性好），其次 GitHub。
     let remote_version = gitee
@@ -172,7 +185,7 @@ fn check_with_status(current: &str) -> CheckOutcome {
     }
 }
 
-pub fn check(current: &str) -> Option<Release> {
+fn check(current: &str) -> Option<Release> {
     check_with_status(current).release
 }
 
@@ -232,11 +245,9 @@ fn cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// 下载 deb 到缓存目录，返回本地路径。
-/// 早期版本支持 curl 进度回调，但 deepin 通知中心不渲染进度条，调用方
-/// 早已改成只传 None；进度解析链是残留代码，且 piped stderr 无人读取时
-/// 有管道写满阻塞的风险，这里改为直接丢弃 stderr。
-pub fn download(release: &Release) -> Result<PathBuf, String> {
+/// 下载 deb 到缓存目录，返回本地路径。调用方只关心成功/失败，
+/// 进度无需上报，因此直接丢弃 curl 的 stderr。
+fn download(release: &Release) -> Result<PathBuf, String> {
     let url = release
         .deb_url
         .as_ref()
@@ -308,7 +319,7 @@ pub enum InstallOutcome {
 
 /// 安装 deb：依次尝试 sudo -n、pkexec、xdg-open。
 /// 本函数只在独立的 --apply-update 助手进程里调用，旧进程此时已退出。
-pub fn install(path: &PathBuf) -> (InstallOutcome, String) {
+fn install(path: &PathBuf) -> (InstallOutcome, String) {
     let deb = path.to_string_lossy();
 
     if Command::new("sudo")

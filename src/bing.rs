@@ -22,7 +22,6 @@ const BING_BASE: &str = "https://www.bing.com";
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 /// 必应支持的图片尺寸档（从大到小），下载失败时逐档回退。
-/// 原先元组第二项是「屏幕宽度阈值」，但全项目从未读取，已简化为纯名称列表。
 const RESOLUTIONS: &[&str] = &["UHD", "1920x1080", "1366x768", "1280x720"];
 
 /// reqwest blocking Client 自带连接池与 TLS 会话复用。原先每次请求都新建 Client，
@@ -54,40 +53,46 @@ fn effective_resolution(cfg: &Config) -> String {
     }
 }
 
-/// 拉取必应图片元数据；index=0 今天，1..=7 过去几天
-pub fn fetch_metadata(cfg: &Config, index: i32) -> Result<(MetaInfo, String), String> {
-    let url = format!("{}?format=js&idx={}&n=1&mkt={}", API_URL, index, cfg.market);
+/// 拉取必应图片元数据：idx=0 今天，1..=7 过去几天；n 为一次拉取的条数。
+fn fetch_images(cfg: &Config, idx: i32, n: i32) -> Result<Vec<(MetaInfo, String)>, String> {
+    let url = format!("{}?format=js&idx={}&n={}&mkt={}", API_URL, idx, n, cfg.market);
     let resp = client()
         .get(&url)
         .send()
         .map_err(|e| format!("请求失败: {e}"))?;
     let json: serde_json::Value = resp.json().map_err(|e| format!("解析失败: {e}"))?;
-
-    let image = json
+    let images = json
         .get("images")
-        .and_then(|v| v.get(0))
+        .and_then(|v| v.as_array())
         .ok_or_else(|| "接口未返回图片数据".to_string())?;
-
-    let s = |k: &str| -> String {
-        image
-            .get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-
-    let meta = MetaInfo {
-        enddate: s("enddate"),
-        title: s("title"),
-        copyright: s("copyright"),
-        copyrightlink: s("copyrightlink"),
-    };
-
-    let urlbase = s("urlbase");
     let res = effective_resolution(cfg);
-    let image_url = image_url_for(&urlbase, &s("url"), &res);
+    let mut out = Vec::new();
+    for image in images {
+        let s = |k: &str| -> String {
+            image
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let meta = MetaInfo {
+            enddate: s("enddate"),
+            title: s("title"),
+            copyright: s("copyright"),
+            copyrightlink: s("copyrightlink"),
+        };
+        let url = image_url_for(&s("urlbase"), &s("url"), &res);
+        out.push((meta, url));
+    }
+    Ok(out)
+}
 
-    Ok((meta, image_url))
+/// 拉取单张图片元数据；index=0 今天，1..=7 过去几天。
+fn fetch_metadata(cfg: &Config, index: i32) -> Result<(MetaInfo, String), String> {
+    fetch_images(cfg, index, 1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "接口未返回图片数据".to_string())
 }
 
 /// 根据 urlbase 和尺寸档拼出直链
@@ -147,36 +152,7 @@ fn resolution_from_url(image_url: &str) -> String {
 
 /// 批量拉取最近 N 天元数据（一次 API 调用）
 pub fn fetch_recent(cfg: &Config, n: i32) -> Result<Vec<(MetaInfo, String)>, String> {
-    let url = format!("{}?format=js&idx=0&n={}&mkt={}", API_URL, n, cfg.market);
-    let resp = client()
-        .get(&url)
-        .send()
-        .map_err(|e| format!("请求失败: {e}"))?;
-    let json: serde_json::Value = resp.json().map_err(|e| format!("解析失败: {e}"))?;
-    let images = json
-        .get("images")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "接口未返回图片数据".to_string())?;
-    let res = effective_resolution(cfg);
-    let mut out = Vec::new();
-    for image in images {
-        let s = |k: &str| -> String {
-            image
-                .get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let meta = MetaInfo {
-            enddate: s("enddate"),
-            title: s("title"),
-            copyright: s("copyright"),
-            copyrightlink: s("copyrightlink"),
-        };
-        let url = image_url_for(&s("urlbase"), &s("url"), &res);
-        out.push((meta, url));
-    }
-    Ok(out)
+    fetch_images(cfg, 0, n)
 }
 
 fn slug(url: &str) -> String {
@@ -197,7 +173,7 @@ fn slug(url: &str) -> String {
 /// 壁纸对应的本地文件路径。
 /// 用户导入的本地壁纸 image_url 是 file:// 原路径，直接引用、不复制进软件图库；
 /// 必应壁纸仍按归档规则解析到save_dir。文件不存在也不重新下载本地图。
-pub fn wallpaper_file(meta: &MetaInfo, image_url: &str) -> PathBuf {
+fn wallpaper_file(meta: &MetaInfo, image_url: &str) -> PathBuf {
     if let Some(p) = image_url.strip_prefix("file://") {
         return PathBuf::from(p);
     }
@@ -270,11 +246,10 @@ fn cmd_output(argv: &[&str]) -> Option<std::process::Output> {
     match rx.recv_timeout(CMD_TIMEOUT) {
         Ok(Ok(out)) => Some(out),
         _ => {
-            // 杀掉整个进程组（负 pid）
+            // 杀掉整个进程组（负 pid 已包含子进程本身，无需再单独杀一次）
             let _ = Command::new("kill")
                 .args(["-9", &format!("-{pid}")])
                 .output();
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
             eprintln!("[warn] 命令超时已终止: {} (pid {pid})", argv[0]);
             None
         }
@@ -283,6 +258,24 @@ fn cmd_output(argv: &[&str]) -> Option<std::process::Output> {
 
 fn cmd(argv: &[&str]) -> Option<String> {
     cmd_output(argv).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// DDE Appearance1 的 dbus-send 公共参数前缀，集中维护以保证各调用的参数顺序一致。
+/// `print_reply` 对应个别调用点原本就不带 --print-reply 的历史差异，原样保留。
+fn appearance_dbus<'a>(method: &'a str, args: &[&'a str], print_reply: bool) -> Vec<&'a str> {
+    let mut argv = vec![
+        "dbus-send",
+        "--session",
+        "--dest=org.deepin.dde.Appearance1",
+        "--type=method_call",
+    ];
+    if print_reply {
+        argv.push("--print-reply");
+    }
+    argv.push("/org/deepin/dde/Appearance1");
+    argv.push(method);
+    argv.extend_from_slice(args);
+    argv
 }
 
 fn gv_quote(s: &str) -> String {
@@ -311,16 +304,11 @@ pub fn set_wallpaper(path: &Path) -> bool {
     let uri = format!("file://{}", path.display());
     let mut ok = false;
 
-    if let Some(out) = cmd(&[
-        "dbus-send",
-        "--session",
-        "--dest=org.deepin.dde.Appearance1",
-        "--type=method_call",
-        "--print-reply",
-        "/org/deepin/dde/Appearance1",
+    if let Some(out) = cmd(&appearance_dbus(
         "org.deepin.dde.Appearance1.SetCurrentWorkspaceBackground",
-        &format!("string:{uri}"),
-    ]) {
+        &[&format!("string:{uri}")],
+        true,
+    )) {
         if !out.contains("Error") {
             ok = true;
         }
@@ -399,17 +387,15 @@ pub fn sync_dde_restore_wallpaper(uri: &str) {
         }
     }
     for (idx, mon) in &combos {
-        let _ = cmd(&[
-            "dbus-send",
-            "--session",
-            "--dest=org.deepin.dde.Appearance1",
-            "--type=method_call",
-            "/org/deepin/dde/Appearance1",
+        let _ = cmd(&appearance_dbus(
             "org.deepin.dde.Appearance1.SetWorkspaceBackgroundForMonitor",
-            &format!("int32:{idx}"),
-            &format!("string:{mon}"),
-            &format!("string:{uri}"),
-        ]);
+            &[
+                &format!("int32:{idx}"),
+                &format!("string:{mon}"),
+                &format!("string:{uri}"),
+            ],
+            false,
+        ));
     }
 
     // 2) DBus 调用会让 DDE 重写 config.json；重新读入后把所有条目的 uri 统一成
@@ -541,6 +527,17 @@ pub fn apply_from_preview(
     // 改由每日壁纸规则决定（每日开关开=按日更换，关=保持当前不换）。
     // 收藏轮播自身切换走 apply_favorite → view=fav，仍是 favorite 模式。
     state.wallpaper_mode = if view == "fav" { "favorite" } else { "daily" }.into();
+    // 0.2.90：设置页「壁纸图库」读的是 prefs.wallpaper_source（不是 state.wallpaper_mode），
+    // 此前只改 state，导致收藏壁纸已应用但设置页仍显示「每日壁纸」，更换方式/频率
+    // 的显隐也跟着错。按同一 view 同步偏好，让界面与当前壁纸来源一致。
+    {
+        let src = if view == "fav" { "favorite" } else { "daily" };
+        let mut prefs = crate::config::load_prefs();
+        if prefs.wallpaper_source != src {
+            prefs.wallpaper_source = src.into();
+            crate::config::save_prefs(&prefs);
+        }
+    }
     // 记住是在哪个视图设的，托盘左键据此打开对应视图
     state.wallpaper_view = view.into();
     // 记住该视图上次设的壁纸，供点标签时恢复各自模式的壁纸（重启后仍保留）。
@@ -586,18 +583,12 @@ pub fn apply_favorite(item: &crate::config::HistoryItem) -> Result<String, Strin
 }
 
 /// 读取系统壁纸轮播配置（DBus 属性 WallpaperSlideShow，形如 {"DP-0&&1":"900"}）
-pub fn get_slideshow() -> String {
-    cmd(&[
-        "dbus-send",
-        "--session",
-        "--dest=org.deepin.dde.Appearance1",
-        "--type=method_call",
-        "--print-reply",
-        "/org/deepin/dde/Appearance1",
+fn get_slideshow() -> String {
+    cmd(&appearance_dbus(
         "org.freedesktop.DBus.Properties.Get",
-        "string:org.deepin.dde.Appearance1",
-        "string:WallpaperSlideShow",
-    ])
+        &["string:org.deepin.dde.Appearance1", "string:WallpaperSlideShow"],
+        true,
+    ))
     .and_then(|out| {
         // 输出末行形如: variant       string "{"DP-0&&1":"900"}"
         let line = out.lines().last()?;
@@ -638,17 +629,11 @@ pub fn disable_system_slideshow() -> String {
         }
         // DBus 方法期望裸监控名（如 DP-0），它自己会补 &&<工作区> 后缀
         let bare = monitor.split("&&").next().unwrap_or(monitor);
-        let _ = cmd(&[
-            "dbus-send",
-            "--session",
-            "--dest=org.deepin.dde.Appearance1",
-            "--type=method_call",
-            "--print-reply",
-            "/org/deepin/dde/Appearance1",
+        let _ = cmd(&appearance_dbus(
             "org.deepin.dde.Appearance1.SetWallpaperSlideShow",
-            &format!("string:{}", bare),
-            "string:0",
-        ]);
+            &[&format!("string:{}", bare), "string:0"],
+            true,
+        ));
     }
     raw
 }
@@ -666,17 +651,11 @@ pub fn restore_slideshow(raw: &str) -> bool {
     for (monitor, interval) in map {
         let secs = interval.as_str().unwrap_or("0");
         let bare = monitor.split("&&").next().unwrap_or(&monitor);
-        let succeeded = cmd_output(&[
-            "dbus-send",
-            "--session",
-            "--dest=org.deepin.dde.Appearance1",
-            "--type=method_call",
-            "--print-reply",
-            "/org/deepin/dde/Appearance1",
+        let succeeded = cmd_output(&appearance_dbus(
             "org.deepin.dde.Appearance1.SetWallpaperSlideShow",
-            &format!("string:{}", bare),
-            &format!("string:{}", secs),
-        ])
+            &[&format!("string:{}", bare), &format!("string:{}", secs)],
+            true,
+        ))
         .map(|o| o.status.success())
         .unwrap_or(false);
         if !succeeded {
@@ -684,13 +663,6 @@ pub fn restore_slideshow(raw: &str) -> bool {
         }
     }
     ok
-}
-
-pub fn open_url(url: &str) {
-    if url.is_empty() {
-        return;
-    }
-    let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
 pub fn notify(title: &str, body: &str) {
@@ -701,10 +673,8 @@ pub fn notify(title: &str, body: &str) {
 }
 
 /// 发送一条带 replaces_id 的通知，返回通知 id 供后续替换。
-///
-/// 用 gdbus 直接调 org.freedesktop.Notifications.Notify。deepin 的通知中心
-/// 不渲染 value 进度条，调用方现在只用「头（检查中）+ 尾（结果）」两条通知，
-/// percent 参数保留为接口兼容（0/100），不再有逐百分比推送的分支。
+/// 用 gdbus 直接调 org.freedesktop.Notifications.Notify；percent 写入 value
+/// 提示，调用方只传 0/100 表示开始与结束。
 pub fn notify_progress(title: &str, body: &str, percent: u32, replaces_id: u32) -> Option<u32> {
     // 0.2.87：更新通知开关已移除，进度通知恒开启。
     let pct = percent.min(100) as i32;
@@ -846,6 +816,14 @@ mod tests {
             preview_body.contains("if view == \"fav\" { \"favorite\" } else { \"daily\" }"),
             "画廊选图的壁纸来源须按标签设置：fav→favorite, all→daily"
         );
+        // 0.2.90 回归：设置页读的是 prefs.wallpaper_source，必须与 state 同步，
+        // 否则收藏壁纸已应用但「壁纸图库」仍显示每日壁纸、更换方式/频率显隐也错。
+        assert!(preview_body.contains("crate::config::load_prefs()"),
+                "设壁纸时须同步 prefs.wallpaper_source 给设置页回显");
+        assert!(preview_body.contains("prefs.wallpaper_source = src.into()"),
+                "须按 view 写入壁纸图库偏好");
+        assert!(preview_body.contains("crate::config::save_prefs(&prefs)"),
+                "同步后的偏好须落盘，重启后仍一致");
         // 收藏轮播自身切换必须仍显式传 fav，避免被误判为 daily 而停用自己。
         let fav_apply = &src[src.find("pub fn apply_favorite(").unwrap()..];
         assert!(fav_apply.contains("apply_from_preview(&item.meta, &item.image_url, index, \"fav\")"),

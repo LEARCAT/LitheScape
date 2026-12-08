@@ -2,7 +2,8 @@
 //!
 //! 检测走 X11 的 _NET_ACTIVE_WINDOW / _NET_WM_STATE，
 //! 不引入 x11rb 依赖（本项目当前无 X11 crate，外部 xprop 在 deepin 上稳定可用）。
-//! 暂停状态放在进程内原子量里，轮播线程只读，不反复读写配置文件。
+//! 暂停状态放在进程内原子量里，轮播线程只读；仅在恢复时读写一次收藏轮播配置，
+//! 把计时起点顺延暂停时长。
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};

@@ -4,8 +4,9 @@
 //! deepin V25 的 dock 同时支持 SNI，图标会在托盘区显示。
 
 use crate::config::{
-    fav_slideshow_secs, fav_slideshow_timed, is_favorite_mode, load_fav_slideshow, load_favorites,
-    load_state, save_fav_slideshow, Config, MetaInfo, State,
+    current_wallpaper_view_is_fav_from, fav_slideshow_secs, fav_slideshow_timed, is_favorite_mode,
+    is_favorite_mode_from, is_favorite_mode_with, load_fav_slideshow, load_favorites, load_state,
+    save_fav_slideshow, Config, HistoryItem, MetaInfo, State,
 };
 use crate::{bing, VERSION};
 use std::collections::HashMap;
@@ -18,7 +19,6 @@ use tokio::sync::mpsc::UnboundedSender;
 
 // 菜单项 ID
 const ID_NOW: i32 = 1;
-const ID_STORY: i32 = 4;
 const ID_UPDATE: i32 = 8;
 const ID_QUIT: i32 = 9;
 const ID_PREVIEW: i32 = 10; // 壁纸画廊
@@ -249,9 +249,6 @@ impl SniItem {
     fn context_menu(&self, _x: i32, _y: i32) {
         // DBusMenu 由客户端通过 Menu 属性拉取，无需额外动作
     }
-
-    #[zbus(signal)]
-    async fn new_title(signal_ctxt: &zbus::object_server::SignalContext<'_>) -> zbus::Result<()>;
 }
 
 /// 菜单点击发送端：由 event() 持有，只负责投递 id，绝不在 DBus 回调里执行业务逻辑。
@@ -292,10 +289,11 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
         ID_TOGGLE | ID_PREVIEW | ID_FAVORITES | ID_SETTINGS => {
             // 「壁纸收藏」菜单固定进收藏；左键点托盘则跟随当前壁纸的设置来源——
             // 收藏里设的就进收藏，全部壁纸里设的就进全部。
-            let favorites = id == ID_FAVORITES || crate::config::current_wallpaper_view_is_fav();
+            // 复用同一次 load_state 的结果，避免为判断视图重复反序列化 state.json。
+            let state: State = load_state();
+            let favorites = id == ID_FAVORITES || current_wallpaper_view_is_fav_from(&state);
             let settings = id == ID_SETTINGS;
             let toggle = id == ID_TOGGLE;
-            let state: State = load_state();
             let label = if settings { "功能设置" }
                         else if id == ID_FAVORITES { "壁纸收藏" }
                         else { "壁纸画廊" };
@@ -328,12 +326,6 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                 crate::gallery::toggle(port, favorites, state.current_index);
             } else {
                 crate::gallery::open(port, favorites, state.current_index);
-            }
-        }
-        ID_STORY => {
-            let state: State = load_state();
-            if let Some(meta) = state.meta.get(&state.current_index.to_string()) {
-                bing::open_url(&meta.copyrightlink);
             }
         }
         ID_UPDATE => {
@@ -401,13 +393,6 @@ impl DbMenu {
     fn about_to_show(&self, id: i32) -> zbus::fdo::Result<bool> {
         Ok(id == 0)
     }
-
-    #[zbus(signal)]
-    async fn layout_updated(
-        signal_ctxt: &zbus::object_server::SignalContext<'_>,
-        revision: u32,
-        parent: i32,
-    ) -> zbus::Result<()>;
 }
 
 /// 软件更新：检查 + 下载，只发头尾两条通知，最后把 deb 路径回传主循环。
@@ -577,10 +562,23 @@ pub fn spawn_favorite_rotation(shared: Shared) {
         }
         // 只在「当前是收藏壁纸」时轮换；用户选用每日壁纸时保持当日壁纸，
         // 不会被收藏轮播覆盖（对应：每日壁纸 = 自动使用当日壁纸）。
-        if !is_favorite_mode() {
+        // 判定视图需要收藏列表时，顺带把同一份列表留给下面的轮换使用，
+        // 避免每轮重复反序列化 favorites.json。
+        let state: State = load_state();
+        let mut loaded_favorites: Option<Vec<HistoryItem>> = None;
+        let is_fav = if state.wallpaper_mode.is_empty() {
+            let f = load_favorites();
+            let v = is_favorite_mode_with(&state, &f);
+            loaded_favorites = Some(f);
+            v
+        } else {
+            // wallpaper_mode 非空时判定不读收藏列表，保持原有的最少读盘次数。
+            is_favorite_mode_from(&state)
+        };
+        if !is_fav {
             continue;
         }
-        let favorites = load_favorites();
+        let favorites = loaded_favorites.unwrap_or_else(load_favorites);
         if favorites.is_empty() {
             continue;
         }

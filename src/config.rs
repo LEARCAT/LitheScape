@@ -63,7 +63,7 @@ pub struct State {
     pub meta: std::collections::HashMap<String, MetaInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct MetaInfo {
     pub enddate: String,
@@ -74,7 +74,7 @@ pub struct MetaInfo {
 
 /// 历史归档条目：Bing 接口只给最近 8 天，把每天拉到的壁纸存下来，
 /// 用得越久历史越长。按 enddate 去重。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct HistoryItem {
     pub meta: MetaInfo,
@@ -82,7 +82,7 @@ pub struct HistoryItem {
 }
 
 /// 归档最多保留天数，防止无限增长（一年足够）
-pub const HISTORY_MAX: usize = 365;
+const HISTORY_MAX: usize = 365;
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -134,23 +134,23 @@ pub fn is_favorite(enddate: &str) -> bool {
 }
 
 /// 当前是否处于「收藏 / 用户选定壁纸」模式。
-/// 老版本 state 没有 wallpaper_mode 字段，首次升级时按当前壁纸是否已收藏推断一次。
+/// 老版本 state 没有 wallpaper_mode 字段时，每次调用都按当前壁纸是否已收藏推断。
 pub fn is_favorite_mode() -> bool {
     is_favorite_mode_from(&load_state())
 }
 
 /// 当前壁纸是在哪个画廊视图设置的，供托盘左键打开对应视图。
+/// 复用已加载的 State，避免调用方重复反序列化 state.json。
 /// 优先用设置时记录的 wallpaper_view；老状态没有该字段时回退到
 /// wallpaper_mode（收藏 / 用户选定视为收藏视图，每日壁纸视为全部视图）。
-pub fn current_wallpaper_view_is_fav() -> bool {
-    let st = load_state();
+pub(crate) fn current_wallpaper_view_is_fav_from(st: &State) -> bool {
     if !st.wallpaper_view.is_empty() {
         return st.wallpaper_view == "fav";
     }
     // 老状态没有设置来源字段。wallpaper_mode=favorite 同时涵盖「收藏里设的」
     // 和「全部里设的历史壁纸」，不能直接当收藏视图；用当前壁纸是否真在收藏夹
     // 里来区分。每日壁纸（daily）归全部视图。
-    st.wallpaper_mode != "daily" && is_favorite_from(&st)
+    st.wallpaper_mode != "daily" && is_favorite_from(st)
 }
 
 /// 当前壁纸是否已收藏（无 IO 版本，复用已有 State）。
@@ -166,6 +166,15 @@ pub(crate) fn is_favorite_mode_from(st: &State) -> bool {
     is_favorite_from(st)
 }
 
+/// is_favorite_mode 的无 IO 版本，同时复用已加载的收藏列表，
+/// 供轮播线程避免重复读 favorites.json。
+pub(crate) fn is_favorite_mode_with(st: &State, favorites: &[HistoryItem]) -> bool {
+    if !st.wallpaper_mode.is_empty() {
+        return st.wallpaper_mode == "favorite";
+    }
+    !st.last_date.is_empty() && favorites.iter().any(|h| h.meta.enddate == st.last_date)
+}
+
 /// 桌面天气浮层配置（独立 JSON，避免动壁纸主配置）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,9 +185,9 @@ pub struct WeatherConfig {
     pub size: String,
     /// 卡片位置：top-right / bottom-right（默认右上）
     pub position: String,
-    /// 城市名（自动定位或手动选择后回填，仅用于展示与 MSN 链接）
+    /// 城市名（自动定位或手动选择后回填，用于天气查询与展示）
     pub city: String,
-    /// 行政区/省份，MSN 链接用
+    /// 行政区/省份，用于天气查询
     pub admin: String,
     /// 纬度
     pub lat: f64,
@@ -556,7 +565,9 @@ pub fn save_history(items: &[HistoryItem]) {
 /// gallery 侧的文件戳缓存误判失效。返回是否有变化。
 pub fn merge_history(fresh: Vec<HistoryItem>) -> bool {
     let mut all = load_history();
-    let before = serde_json::to_string(&all).unwrap_or_default();
+    // HistoryItem 全由字符串字段组成，逐字段相等 ⇔ JSON 序列化结果相等。
+    // 保留一份改动前的克隆做比较，避免为了判定变化把整表序列化两遍。
+    let before = all.clone();
     // 用 enddate 作键：新数据覆盖同日期旧数据
     for item in fresh {
         if item.meta.enddate.is_empty() {
@@ -573,8 +584,7 @@ pub fn merge_history(fresh: Vec<HistoryItem>) -> bool {
     if all.len() > HISTORY_MAX {
         all.truncate(HISTORY_MAX);
     }
-    let after = serde_json::to_string(&all).unwrap_or_default();
-    let changed = before != after;
+    let changed = before != all;
     if changed {
         save_history(&all);
     }

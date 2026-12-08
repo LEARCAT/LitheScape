@@ -20,7 +20,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn client() -> reqwest::blocking::Client {
+fn client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
@@ -28,7 +28,7 @@ fn client() -> reqwest::blocking::Client {
             .user_agent("LitheScape/0.2 (desktop weather widget; +https://github.com/LEARCAT/lithescape)")
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new())
-    }).clone()
+    })
 }
 
 /// 单日预报
@@ -55,13 +55,7 @@ pub struct WeatherSnapshot {
     /// 中文天气名（腾讯实况，如"晴"；前端据此选图标更可靠）
     #[serde(default)]
     pub desc: String,
-    /// 数据来源："tencent"=国内实况，"open-meteo"=数值模型兜底
-    #[serde(default)]
-    pub source: String,
-    pub is_day: bool,
     pub days: Vec<DayForecast>,
-    /// 数据时间戳，前端判断是否过期
-    pub updated: i64,
 }
 
 /// 内存缓存：10 分钟内重复请求直接复用，避免配置/窗口频繁读触发联网。
@@ -86,13 +80,15 @@ fn save_cache_file(s: &WeatherSnapshot) {
 }
 
 /// 后台拉一次天气并更新内存缓存。绝不在此阻塞调用方（尤其 GUI 线程）。
-fn spawn_fetch(cfg: WeatherConfig, slot: Arc<Mutex<(i64, WeatherSnapshot)>>) {
+fn spawn_fetch(slot: Arc<Mutex<(i64, WeatherSnapshot)>>) {
     if FETCHING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
     }
+    // 只有确认要联网时才读 weather.json；缓存命中路径不产生这次磁盘 IO。
+    let cfg = load_weather();
     std::thread::spawn(move || {
         if let Some(fresh) = fetch(cfg.lat, cfg.lon, &cfg.city, &cfg.admin) {
             if let Ok(mut g) = slot.lock() {
@@ -205,8 +201,6 @@ struct ForecastResp {
 struct Current {
     temperature_2m: f64,
     weather_code: i32,
-    #[serde(default)]
-    is_day: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -316,10 +310,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
         temp,
         code: tencent_code(&obs.weather_code),
         desc: obs.weather,
-        source: "tencent".to_string(),
-        is_day: true, // 腾讯实况不区分昼夜，图标已改为按天气现象不按昼夜
         days,
-        updated: now_secs(),
     };
     Some(snap)
 }
@@ -355,15 +346,12 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
         temp: data.current.temperature_2m,
         code: data.current.weather_code,
         desc: String::new(),
-        source: "open-meteo".to_string(),
-        is_day: data.current.is_day == 1,
         days,
-        updated: now_secs(),
     })
 }
 
 /// 拉取天气快照：腾讯天气为主，失败回退 Open-Meteo，再失败回退磁盘缓存。
-pub fn fetch(lat: f64, lon: f64, city: &str, admin: &str) -> Option<WeatherSnapshot> {
+fn fetch(lat: f64, lon: f64, city: &str, admin: &str) -> Option<WeatherSnapshot> {
     let snap = fetch_tencent(city, admin)
         .or_else(|| fetch_open_meteo(lat, lon, city, admin))
         .or_else(load_cache_file)?;
@@ -374,7 +362,6 @@ pub fn fetch(lat: f64, lon: f64, city: &str, admin: &str) -> Option<WeatherSnaps
 /// 取快照：内存缓存 10 分钟，过期则从磁盘缓存读，再决定要不要联网刷新。
 /// 这个接口供 HTTP 路由同步调用，不能长时间阻塞，网络失败必须快速返回缓存。
 pub fn snapshot() -> WeatherSnapshot {
-    let cfg = load_weather();
     let slot = SNAPSHOT_CACHE
         .get_or_init(|| Arc::new(Mutex::new((0, WeatherSnapshot::default()))))
         .clone();
@@ -390,7 +377,7 @@ pub fn snapshot() -> WeatherSnapshot {
         // 缓存过期：旧数据立刻返回，联网刷新放后台。原先这里会在 GUI 线程的
         // /weather 请求里同步 fetch（超时 12 秒），切大小卡时表现为界面卡死。
         if !s.days.is_empty() {
-            spawn_fetch(cfg, slot.clone());
+            spawn_fetch(slot.clone());
             return s.clone();
         }
     }
@@ -400,7 +387,7 @@ pub fn snapshot() -> WeatherSnapshot {
     if let Ok(mut g) = slot.lock() {
         *g = (now, initial.clone());
     }
-    spawn_fetch(cfg, slot);
+    spawn_fetch(slot);
     initial
 }
 
@@ -408,11 +395,11 @@ pub fn snapshot() -> WeatherSnapshot {
 /// 旧代码把内存缓存清成空再同步 fetch，紧接着 GUI 的 /weather 请求会误判为
 /// 「无缓存」而在 GUI 线程联网 12 秒——这是大小卡切换卡顿的根因。
 pub fn refresh() {
-    let cfg = load_weather();
     let slot = SNAPSHOT_CACHE
         .get_or_init(|| Arc::new(Mutex::new((0, WeatherSnapshot::default()))))
         .clone();
-    spawn_fetch(cfg, slot);
+    // spawn_fetch 内部确认没有并发联网任务后才读配置，避免无谓的 weather.json IO。
+    spawn_fetch(slot);
 }
 
 /// 城市搜索结果
@@ -473,40 +460,21 @@ pub fn search_city(query: &str) -> Vec<CityResult> {
 }
 
 /// 极简 URL 编码：中文按 UTF-8 字节逐字节 %XX，空格用 +。
-pub fn urlencode(s: &str) -> String {
-    let mut out = String::new();
+fn urlencode(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{:02X}", b)),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
-}
-
-/// MSN 天气跳转链接。loc 是 base64(JSON)，含经纬度与城市信息，让 MSN 精确定位到该城市。
-pub fn msn_url(city: &str, admin: &str, lat: f64, lon: f64) -> String {
-    let loc_json = format!(
-        "{{\"s\":\"{}\",\"r\":\"{}\",\"c\":\"中国\",\"i\":\"CN\",\"g\":\"zh-cn\",\"x\":\"{}\",\"y\":\"{}\"}}",
-        json_escape(city),
-        json_escape(admin),
-        lon,
-        lat
-    );
-    let encoded = urlencode(&loc_json);
-    format!(
-        "https://www.msn.cn/zh-cn/weather/forecast/in-{},{}?loc={}&weadegreetype=C",
-        urlencode(city),
-        urlencode(admin),
-        encoded
-    )
-}
-
-fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(test)]
@@ -583,14 +551,6 @@ mod tests {
     }
 
     #[test]
-    fn msn_url_contains_location() {
-        let u = msn_url("东莞", "广东", 23.018, 113.749);
-        assert!(u.starts_with("https://www.msn.cn/zh-cn/weather/forecast/in-"));
-        assert!(u.contains("loc="));
-        assert!(u.contains("weadegreetype=C"));
-    }
-
-    #[test]
     fn weather_config_defaults_on_for_fresh_install() {
         // 全新安装默认开启桌面天气；用户配置文件存在时 load_weather 读用户值，
         // 重装/更新不会覆盖（init_defaults_once 仅在文件不存在时写默认值）。
@@ -612,8 +572,9 @@ mod tests {
         let (city, admin) = verify_location(city, admin);
         eprintln!("verified: city={city} admin={admin}");
         let snap = fetch(lat, lon, &city, &admin).expect("校准后应能取到天气快照");
-        eprintln!("weather: {} {} {}° source={}", snap.city, snap.admin, snap.temp, snap.source);
-        assert_eq!(snap.source, "tencent", "校准后应命中腾讯实况源");
+        eprintln!("weather: {} {} {}° {}", snap.city, snap.admin, snap.temp, snap.desc);
+        // 腾讯实况带中文天气名，Open-Meteo 兜底源为空，据此判断是否命中主源。
+        assert!(!snap.desc.is_empty(), "校准后应命中腾讯实况源");
         assert!(snap.temp > 0.0, "实况温度应为有效正数");
     }
 }

@@ -491,39 +491,20 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                 bing::notify("设置失败", &msg);
             }
         }
-        let json = serde_json::json!({ "ok": ok, "msg": msg }).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({ "ok": ok, "msg": msg }));
     } else if let Some(rest) = path.strip_prefix("/fav/") {
         // /fav/<index> —— 收藏 / 取消收藏，返回切换后的状态
         let idx: i32 = rest.parse().unwrap_or(0);
         let (ok, fav) = toggle_favorite(shared, idx);
-        let json = serde_json::json!({ "ok": ok, "fav": fav }).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({ "ok": ok, "fav": fav }));
     } else if path == "/favcfg" {
         // 读取收藏自动更换设置
         let c = crate::config::load_fav_slideshow();
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "enabled": c.enabled,
             "interval": c.interval,
             "unit": c.unit,
-        })
-        .to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/favcfg/set" {
         // 保存收藏自动更换设置。勾选/改时间都只记配置，不立即换壁纸：
         // 计时起点设为当前时刻，轮播线程按用户选定的间隔到期后才切第一张。
@@ -534,7 +515,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         // 可能刚选完没多久就换，和下拉显示的间隔对不上。
         let mut schedule_changed = false;
         if let Some(v) = query_param(&query, "enabled") {
-            let next = v == "1" || v.eq_ignore_ascii_case("true");
+            let next = parse_bool(&v);
             if c.enabled != next {
                 schedule_changed = true;
             }
@@ -568,32 +549,19 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             c.last_switch = chrono::Local::now().timestamp().to_string();
         }
         crate::config::save_fav_slideshow(&c);
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "ok": true,
             "enabled": c.enabled,
             "interval": c.interval,
             "unit": c.unit,
-        })
-        .to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/import" {
         // /import?path=<urlencoded>&path=<urlencoded>... —— 批量导入本地壁纸并加入收藏。
         // 系统文件对话框一次可多选，这里一次收齐所有路径、只写一次盘；
         // 返回每个新壁纸的 index（与 path 顺序一致），前端据此刷新并定位。
         let paths: Vec<String> = query_params(&query, "path");
         let (ok, msg, indexes) = import_local(&paths);
-        let json = serde_json::json!({ "ok": ok, "msg": msg, "indexes": indexes }).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({ "ok": ok, "msg": msg, "indexes": indexes }));
     } else if path == "/data" {
         // PyQt5 画廊的数据接口：返回内嵌页面同款 items 数组 + 主题。
         // 数据按「最旧 → 今天」排列，index 仍是真实序号（/img /set /fav 按它查找）。
@@ -617,7 +585,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
     } else if path == "/weathercfg" {
         // 读取天气浮层配置
         let c = crate::config::load_weather();
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "enabled": c.enabled,
             "size": c.size,
             "position": c.position,
@@ -633,14 +601,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "show_weather": c.show_weather,
             "style": c.style,
             "styles": c.styles,
-        })
-        .to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/weathercfg/set" {
         // 保存天气浮层配置。enabled/size/city/admin/lat/lon 均可单独更新。
         let mut c = crate::config::load_weather();
@@ -655,7 +616,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             }
         }
         if let Some(v) = query_param(&query, "enabled") {
-            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            c.enabled = parse_bool(&v);
         }
         if let Some(v) = query_param(&query, "size") {
             if v == "big" || v == "small" {
@@ -668,10 +629,10 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             }
         }
         if let Some(v) = query_param(&query, "show_date") {
-            c.show_date = v == "1" || v.eq_ignore_ascii_case("true");
+            c.show_date = parse_bool(&v);
         }
         if let Some(v) = query_param(&query, "show_weather") {
-            c.show_weather = v == "1" || v.eq_ignore_ascii_case("true");
+            c.show_weather = parse_bool(&v);
         }
         if let Some(v) = query_param(&query, "city") {
             c.city = v;
@@ -690,7 +651,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             }
         }
         if let Some(v) = query_param(&query, "auto_located") {
-            c.auto_located = v == "1" || v.eq_ignore_ascii_case("true");
+            c.auto_located = parse_bool(&v);
         }
         // 只接受内置字体 key，避免把任意字符串写进配置影响 Qt 渲染。
         const FONT_KEYS: &[&str] = &[
@@ -750,7 +711,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         } else {
             let _ = send_qt_cmd(&cmd);
         }
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "ok": true,
             "enabled": c.enabled,
             "size": c.size,
@@ -763,50 +724,29 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "show_weather": c.show_weather,
             "style": c.style,
             "styles": c.styles,
-        })
-        .to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/smartpause" {
         // 智能暂停配置与当前状态（功能设置页开关读取）
         let c = crate::config::load_smart_pause();
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "enabled": c.enabled,
             "paused": crate::smart_pause::is_paused(),
-        })
-        .to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/smartpause/set" {
         // 智能暂停开关
         let mut c = crate::config::load_smart_pause();
         if let Some(v) = query_param(&query, "enabled") {
-            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            c.enabled = parse_bool(&v);
         }
         crate::config::save_smart_pause(&c);
         if !c.enabled {
             crate::smart_pause::clear_pause();
         }
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "ok": true,
             "enabled": c.enabled,
             "paused": crate::smart_pause::is_paused(),
-        })
-        .to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/citysearch" {
         // 城市名搜索：?q=<城市>，返回下拉候选
         let q = query_param(&query, "q").unwrap_or_default();
@@ -818,45 +758,24 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "application/json; charset=utf-8",
             json.as_bytes(),
         );
-    } else if path == "/msnurl" {
-        // MSN 天气链接：?lat=&lon= 精确定位到该城市
-        let lat = query_param(&query, "lat").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        let lon = query_param(&query, "lon").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        let c = crate::config::load_weather();
-        let city = if c.city.is_empty() { "天气".to_string() } else { c.city.clone() };
-        let url = crate::weather::msn_url(&city, &c.admin, lat, lon);
-        let json = serde_json::json!({ "url": url }).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
     } else if path == "/viewpick" {
         // 两个标签各自上次「设为壁纸」的 index（-1=该标签还没设过）。
         // 前端切标签时据此决定是否恢复壁纸：有记忆才换，没有就只切画廊。
         let st = crate::config::load_state();
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "daily": st.daily_pick,
             "fav": st.fav_pick,
-        }).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        }));
     } else if path == "/prefs" {
         // 界面偏好（0.2.81 设计稿新增项），前端只读这份。
         let c = crate::config::load_prefs();
-        let json = serde_json::json!({
+        json_response(stream, serde_json::json!({
             "wallpaper_source": c.wallpaper_source,
             "fav_mode": c.fav_mode,
             "theme_color": c.theme_color,
             "ui_mode": c.ui_mode,
             "city_auto": c.city_auto,
-        }).to_string();
-        respond(stream, 200, "application/json; charset=utf-8", json.as_bytes());
+        }));
     } else if path == "/prefs/set" {
         // 写单个偏好字段。白名单避免任意字段写入。
         let mut c = crate::config::load_prefs();
@@ -899,13 +818,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
     } else if path == "/dailymode" {
         // 每日壁纸模式开关：开启=每天自动换成必应当天那张；关闭=保持当前选的每日壁纸
         let c = crate::config::load_daily_mode();
-        let json = serde_json::json!({"enabled": c.enabled}).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({"enabled": c.enabled}));
     } else if path == "/dailymode/restore" {
         // 切回「每日壁纸」标签：按恢复策略静默还原开关状态（不触发换当日壁纸）。
         // 壁纸本体由前端 apply_current 用 daily_pick 那张恢复；这里只管开关。
@@ -917,13 +830,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             c.last_date = chrono::Local::now().format("%Y%m%d").to_string();
         }
         crate::config::save_daily_mode(&c);
-        let json = serde_json::json!({"ok": true, "enabled": c.enabled}).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({"ok": true, "enabled": c.enabled}));
     } else if path == "/dailymode/leave-fav" {
         // 切到「我的收藏」标签：备份当前每日开关状态，再关闭（不动壁纸本体）。
         // 备份用于切回每日标签时的「恢复策略」——恢复成离开前的开关状态。
@@ -931,17 +838,11 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         let mut c = crate::config::load_daily_mode();
         c.enabled = false;
         crate::config::save_daily_mode(&c);
-        let json = serde_json::json!({"ok": true, "enabled": false}).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({"ok": true, "enabled": false}));
     } else if path == "/dailymode/set" {
         let mut c = crate::config::load_daily_mode();
         if let Some(v) = query_param(&query, "enabled") {
-            c.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            c.enabled = parse_bool(&v);
             // 功能设置里手动切换是用户明确意图，同步更新快照：
             // 之后切收藏再切回每日，就恢复到用户这次手动设定的状态。
             c.snapshot_enabled = c.enabled;
@@ -982,13 +883,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                 }
             });
         }
-        let json = serde_json::json!({"ok": true, "enabled": c.enabled}).to_string();
-        respond(
-            stream,
-            200,
-            "application/json; charset=utf-8",
-            json.as_bytes(),
-        );
+        json_response(stream, serde_json::json!({"ok": true, "enabled": c.enabled}));
     } else if path == "/favicon.ico" || path == "/favicon.png" {
         // 网页标签图标用软件自身图标（内嵌 32x32 PNG，不依赖安装路径）
         const FAVICON: &[u8] =
@@ -1164,6 +1059,12 @@ fn toggle_favorite(shared: &Shared, idx: i32) -> (bool, bool) {
     (true, fav)
 }
 
+/// 查询串布尔值："1" / "true"（忽略大小写）为真，其余为假。
+/// 各设置路由共用，避免多处写法漂移。
+fn parse_bool(v: &str) -> bool {
+    v == "1" || v.eq_ignore_ascii_case("true")
+}
+
 /// 取查询串参数。城市名等中文参数由前端 quote() 编码，必须解码后使用，
 /// 否则配置里存的是 %E4%B8%9C%E8%8E%9E 这种乱码（手动设置城市不生效的根因）。
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -1186,6 +1087,12 @@ fn query_params(query: &str, key: &str) -> Vec<String> {
             if k == key { Some(v.to_string()) } else { None }
         })
         .collect()
+}
+
+/// 统一返回 JSON 200 响应（设置类路由共用，序列化与响应头只写一处）。
+fn json_response(stream: &mut TcpStream, value: serde_json::Value) {
+    let body = value.to_string();
+    respond(stream, 200, "application/json; charset=utf-8", body.as_bytes());
 }
 
 fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
@@ -1465,11 +1372,11 @@ mod tests {
     #[test]
     fn qt_script_has_gallery_interactions() {
         // 原生画廊已取代旧浏览器页面：校验内嵌 PyQt5 脚本覆盖关键交互，
-        // 防止清理/改写时误删收藏、自动更换、缩略图滚动、失焦关闭等逻辑。
+        // 防止清理/改写时误删收藏、缩略图滚动、失焦关闭等逻辑。
         for marker in [
             "WIN_W, WIN_H = 360, 520", "THUMB_COLS = 4", "THUMB_GAP = 8",
             "THUMB_ROWS = 4", "THUMB_BUFFER_ROWS = 1", "def _thumb_cache_path",
-            "def _ensure_thumb_tasks", "def _reapply_photo_size", "def _apply_fov_visibility",
+            "def _ensure_thumb_tasks", "def _reapply_photo_size",
             // 0.2.89 后续：缩略图滚动按整行吸附，内容底部留 6px 让 max 对齐行步进。
             "def _scroll_by(self, delta, snap=True)", "target = base - (rows * step if delta > 0 else -rows * step)",
             "self.thumb_area._snap_step = self._init_th + THUMB_GAP",
@@ -1477,14 +1384,17 @@ mod tests {
             // 0.2.81 后续修复：宽高必须同时达标，且长版权英文部分走马灯。
             "iw >= expect_w * 0.9 and ih >= expect_h * 0.9",
             "def _set_sub_text", "def _refresh_sub_text", "def _tick_sub_marquee",
-            // 底栏固定、弹层不误关、缩略图定位、壁纸图库切页联动。
+            // 底栏固定、弹层不误关、缩略图定位、壁纸图库只改设置不跳栏目。
             "self.stage.setFixedHeight(197)", "QApplication.activeModalWidget() is not None",
             // 0.2.89：大图 16:9 完整显示——用 KeepAspectRatio 而非 ByExpanding 裁切。
             "scaled = pm.scaled(target_w, target_h,\n                           Qt.KeepAspectRatio, Qt.SmoothTransformation)",
-            "self._view_pick_found", "def _scroll_cur_thumb", "self.switch_view(target)",
+            "def _scroll_cur_thumb", "壁纸图库已设为%s",
             // 0.2.89：点缩略图设壁纸不再居中跳动；切标签只按整行滚到刚好可见。
             "if first <= row < first + rows_in_view:",
             "target = row if row < first else row - rows_in_view + 1",
+            // 0.2.90：缩略图布局未稳定时 maximum 偏小会把定位 clamp 到顶部；
+            // 收藏上百张时目标行滚不到位，延迟重试到目标行真正可见。
+            "self._scroll_retry = tries + 1",
             // 0.2.89：面板 520 高，缩略图上下留白用两个等权 spacer 均分。
             "self._top_bar_spacer = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)",
             "self._bot_bar_spacer = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)",
@@ -1515,7 +1425,6 @@ mod tests {
             "t.setFixedHeight(31)", "padding:0px 10px 10px 10px",
             "min-height:31px", "(\"radius_photo\", 10), (\"radius_thumb\", 4)",
             "self.settings_layout.setContentsMargins(0, 0, 0, 2)",
-            "QPixmap, QBitmap, QImage",
             // 0.2.89：面板四角跟随系统圆角 + 抗锯齿自绘，移除 setMask 二值遮罩。
             "org.deepin.xsettings", "dtk-window-radius", "def system_window_radius",
             "Qt.WA_TranslucentBackground, True", "Qt.WA_NoSystemBackground, True",
@@ -1537,7 +1446,7 @@ mod tests {
             "def _set_cwc_thumb", "self._set_cwc_thumb(it)", "def wallpaper_date_text",
             "self._popup.set_owner(self.value_btn)", "def _on_pick(self, item)",
             "self.input.setFixedWidth(82)", "self.findChildren(QWidget)]",
-            "class FovCheck", "class CheckIcon", "class ThumbScrollArea",
+            "class CheckIcon", "class ThumbScrollArea",
             "class AddThumbCard", "def _import_local", "class NativeFileDialog",
             "class StoryButton", "self.photo_story.clicked.connect(self.open_story)",
             "bool(it.get(\"s\")) and not is_local", "QFontMetricsF", "br.center()",
@@ -1548,27 +1457,25 @@ mod tests {
             "def _workarea_bottom_sample", "self.toast_timer.start(1000)",
             "class ThumbLoadTask", "class ThumbLoadSignals", "QThreadPool",
             "def _on_thumb_loaded", "self._thumb_gen", "self._thumb_inflight",
-            "def toggle_fav_by_index", "def _save_fov",
+            "def toggle_fav_by_index",
             // 0.2.89：缩略图心形角标只在该卡允许时绘制/响应；每日壁纸仅已收藏显示，
             // 收藏库整页不显示（列表本身即收藏），避免看不到图标却误触取消收藏。
             "show_fav = (self.view == \"all\" and fav)",
             "def __init__(self, pm, active, fav, c, on_click, on_fav, show_fav=True)",
             "if self.show_fav and hx <= pos.x() <= hx + fs and hy <= pos.y() <= hy + fs:",
 
-            "def _days_ago_prefix", "QPushButton(\"每日壁纸\")",
+            "QPushButton(\"每日壁纸\")",
             // 桌面时间天气浮层 + 功能设置页
             "class WeatherOverlay", "class WeatherIcon", "class WeatherDayRow",
             "def _lunar_info", "def _wx_kind", "def _toggle_expand",
             "def _open_tencent", "tianqi.qq.com/?province=",
             "class SettingsToggle", "class SettingsSegment", "class CitySetting",
             "class CityListPopup", "Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool",
-            // 时间下拉复用城市弹窗的自绘圆角（deepin 原生 Qt.Popup 会出方角），
-            // 且 82px 宽度保证「30分钟」在收起态与展开列表都完整显示。
+            // 时间下拉复用城市弹窗的自绘圆角（deepin 原生 Qt.Popup 会出方角）。
             "class RoundedCombo(QComboBox)", "self._popup = CityListPopup(c)",
             // 0.2.73 时间下拉崩溃：RoundedCombo 展开时调用 setCurrentRow，
             // CityListPopup 必须代理到内部 QListWidget，否则一点下拉就退出。
             "self.setCurrentRow = self.inner.setCurrentRow",
-            "self.fovpreset.setFixedSize(82, 28)",
             "def paintEvent", "fillPath(path, QBrush(QColor(self._c[\"surface\"])))",
             "max_x = min(win.right()",
             "def _build_settings", "def _render_settings",
@@ -1585,6 +1492,10 @@ mod tests {
             "self.set_city_auto", "self.set_theme_color", "self.set_ui_mode",
             "/prefs", "/prefs/set", "_sync_wallpaper_settings_visibility",
             "_apply_theme_prefs", "QPalette.Highlight", "更换频率", "主题颜色",
+            // 0.2.90：显隐以底部 tab 实际视图为准（修复切 tab 后偶尔错位）
+            "def _effective_source(self)", "src = source or self._effective_source()",
+            "self._sync_wallpaper_settings_visibility()",
+            "if v in (\"all\", \"fav\"):", "self._view_before_settings",
             // 0.2.89：深色=黑白（忽略主题色偏好）、深色不被 /data theme 覆盖、
             // 导航 hover 图标跟文字一起变色。
             "c[\"accent\"] = \"#D8DCE3\"", "c[\"accent2\"] = \"#AEB4BF\"",

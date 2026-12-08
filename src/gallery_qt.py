@@ -21,8 +21,11 @@ import math
 import random
 import traceback
 import functools
+import base64
+import ctypes
 from collections import namedtuple
-from datetime import date
+from datetime import date, datetime
+from urllib.parse import quote
 import urllib.request
 import subprocess
 from PyQt5.QtCore import (
@@ -30,7 +33,7 @@ from PyQt5.QtCore import (
     QRunnable, QThreadPool, QSize,
 )
 from PyQt5.QtGui import (
-    QPixmap, QBitmap, QImage, QColor, QDesktopServices, QIcon, QCursor, QPalette,
+    QPixmap, QImage, QColor, QDesktopServices, QIcon, QCursor, QPalette,
     QPainter, QPainterPath, QPen, QBrush, QFont, QFontMetricsF,
     QLinearGradient,
 )
@@ -91,6 +94,18 @@ def tint_pixmap(pm, color):
     p.fillRect(out.rect(), QColor(color))
     p.end()
     return out
+
+
+def apply_row_labels(row, c):
+    """设置行标题/副标题的统一配色（字号固定，跟着主题文字色走）。"""
+    lab_title = getattr(row, "lab_title", None)
+    if lab_title is not None:
+        lab_title.setStyleSheet(
+            "QLabel#settitle { color:%s; background:transparent; font-size:12px; }" % c["text"])
+    lab_sub = getattr(row, "lab_sub", None)
+    if lab_sub is not None:
+        lab_sub.setStyleSheet(
+            "QLabel#setsub { color:%s; background:transparent; font-size:11px; }" % c["muted"])
 
 
 def refresh_row_icon(row):
@@ -177,6 +192,30 @@ def _clamp_int(value, default, lo, hi):
         return max(lo, min(hi, int(value)))
     except (TypeError, ValueError):
         return default
+
+
+def _time_style(cfg, key):
+    """读某款字体的 (字号倍率, 位置偏移)，统一 clamp 到设置页同一份区间。"""
+    cfg = cfg or {}
+    scale = _clamp_int((cfg.get("time_font_scale") or {}).get(key, 100),
+                       100, TIME_SCALE_MIN, TIME_SCALE_MAX)
+    offset = _clamp_int((cfg.get("time_font_offset") or {}).get(key, 0),
+                        0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+    return scale, offset
+
+
+def _clamp_popup_x(x, popup_w, anchor):
+    """把弹层横坐标夹在「宿主窗口 ∩ 屏幕」可用区内（左右各留 6px）。
+
+    三个自绘下拉共用：宿主窗口右边缘和屏幕右边缘取较小者，避免弹层越界；
+    可用区过窄时保持原值，不强行压缩到不可用位置。
+    """
+    win = anchor.window().frameGeometry()
+    screen = QApplication.desktop().availableGeometry(anchor)
+    margin = 6
+    min_x = max(win.left(), screen.left()) + margin
+    max_x = min(win.right(), screen.right()) - popup_w - margin
+    return max(min_x, min(x, max_x)) if max_x >= min_x else x
 
 
 def _is_descendant(parent, obj):
@@ -444,19 +483,20 @@ THUMB_ROWS = 4
 # 只给视口前后各一行预加载缩略图：收藏上百张时不再一次性读几百 MB 原图。
 THUMB_BUFFER_ROWS = 1
 THUMB_DISK_CACHE = os.path.expanduser("~/.cache/lithescape/thumbs")
-# 自动更换：勾选框单独控制开关，下拉只保留时间预设，不再塞「从不」。
-# (显示文字, 间隔, 单位)
-FOV_PRESETS = [
-    ("30秒", 30, "sec"),
-    ("1分钟", 1, "min"),
-    ("5分钟", 5, "min"),
-    ("10分钟", 10, "min"),
-    ("15分钟", 15, "min"),
-    ("30分钟", 30, "min"),
-    ("1小时", 1, "hour"),
-    ("登录时", 0, "login"),
-    ("唤醒时", 0, "wake"),
-]
+
+
+def _thumb_metrics(avail):
+    """按可用宽算缩略图统一尺寸：(卡片宽, 卡片高, 四行内容高)。
+
+    窗口固定尺寸、缩略图区左右各留 GUTTER，故 avail 恒为 WIN_W-2*GUTTER；
+    几处布局/渲染共用这一个公式，避免任何一处漏改导致缩略图与设置区不等高。
+    """
+    tw = max(48, int((avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
+    th = int(tw * 9 / 16)
+    content_h = th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6
+    return tw, th, content_h
+
+
 # 本机回环请求必须绕过系统/会话代理。deepin 会话里若设置了 http_proxy，
 # urllib 会先把 127.0.0.1 的请求发给代理，代理返回 502 或超时；看门狗连续
 # 3 次失败就会 app.quit()，表现为「改字体时天气卡片/整个画廊突然退出」。
@@ -1239,8 +1279,6 @@ def _wx_pixmap(name):
     """取缓存的透明 PNG QPixmap（懒解码，避免每次 paint 都 base64 解码）。"""
     pm = _WX_PIXMAP_CACHE.get(name)
     if pm is None:
-        import base64
-        from PyQt5.QtGui import QPixmap
         raw = base64.b64decode(_WX_PNG_B64[name])
         pm = QPixmap()
         pm.loadFromData(raw, "PNG")
@@ -1250,7 +1288,6 @@ def _wx_pixmap(name):
 
 def _weather_icon_painter(painter, kind, cx, cy, size, color):
     """用内嵌 PNG 绘制天气图标（零 QtSvg 依赖，兼容所有 PyQt5 版本）。"""
-    from PyQt5.QtCore import Qt as _Qt
     name = _WX_KIND2SVG.get(kind, "cloud")
     pm = _wx_pixmap(name)
     if pm.isNull():
@@ -1259,7 +1296,7 @@ def _weather_icon_painter(painter, kind, cx, cy, size, color):
     ck = (name, target)
     scaled = _WX_SCALED_CACHE.get(ck)
     if scaled is None:
-        scaled = pm.scaled(target, target, _Qt.KeepAspectRatio, _Qt.SmoothTransformation)
+        scaled = pm.scaled(target, target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         if len(_WX_SCALED_CACHE) > 64:
             _WX_SCALED_CACHE.clear()
         _WX_SCALED_CACHE[ck] = scaled
@@ -1807,10 +1844,7 @@ class WeatherOverlay(QWidget):
 
         base_time_px = px(80)
         key = cfg.get("time_font", "") or "default"
-        scale = _clamp_int((cfg.get("time_font_scale") or {}).get(key, 100),
-                           100, TIME_SCALE_MIN, TIME_SCALE_MAX)
-        offset = _clamp_int((cfg.get("time_font_offset") or {}).get(key, 0),
-                            0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        scale, offset = _time_style(cfg, key)
         time_px = self._alt_time_font(self.m3_time, base_time_px, scale, offset)
         self._time_offset = offset
         # 位置偏移不参与布局高度：面板高度固定，竖线与天气块不会跟着移动。
@@ -1863,8 +1897,7 @@ class WeatherOverlay(QWidget):
             m_top, m_bottom, m_right = 26, 33, 31
         else:
             m_top, m_bottom, m_right = 24, 37, 32
-        from PyQt5.QtWidgets import QApplication as _QA
-        scr = _QA.desktop().availableGeometry(self)
+        scr = QApplication.desktop().availableGeometry(self)
         x = scr.right() - base_w - m_right
         y = scr.bottom() - h - m_bottom if self.position == "bottom-right" else scr.top() + m_top
         self.move(x, y)
@@ -1897,10 +1930,7 @@ class WeatherOverlay(QWidget):
         font = time_font_meta(key)
         family, weight = font.family, font.weight
         # 每款字体各自的倍率/位置；同一份区间常量也用于生成设置页下拉。
-        scale = _clamp_int((cfg.get("time_font_scale") or {}).get(key, 100),
-                           100, TIME_SCALE_MIN, TIME_SCALE_MAX)
-        offset = _clamp_int((cfg.get("time_font_offset") or {}).get(key, 0),
-                            0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        scale, offset = _time_style(cfg, key)
         base_ref = 48 if small else 86
         limit_ref = 150 if small else 230
         # 上下位置不再走 QSS padding：padding 会撑大 label 的 sizeHint，
@@ -1968,15 +1998,6 @@ class WeatherOverlay(QWidget):
         # 设计图：时间大且细、日期/农历白色、竖线右侧白色天气。
         # 全部用 _white 统一设白色 + Qt 阴影描边（text-shadow 在 Qt 无效会变黑字）。
         self._apply_time_font()
-        # 各风格的时间字号倍率：在 _apply_time_font 已算好的字号上再按比例缩放。
-        if met["time"] != 1.0:
-            tp = max(16, int(round((getattr(self, "_time_px", 0) or (48 if small else 86))
-                                   * met["time"])))
-            f = QFont(self.lbl_time.font())
-            f.setPixelSize(tp)
-            self.lbl_time.setFont(f)
-            self._white(self.lbl_time, tp, 400)
-            self._time_px = tp
         self._white(self.lbl_date, 12 if small else 14)
         self._white(self.lbl_lunar, 11 if small else 13)
         self._white(self.lbl_temp,
@@ -1996,10 +2017,8 @@ class WeatherOverlay(QWidget):
         time_h = max(50 if small else 80, int(round(time_px / base_px * (50 if small else 80))))
         date_h = 18 if small else 22
         lunar_h = 16 if small else 20
-        # 风格隐藏农历时把行高回收为 0，卡片不留白；range 隐藏同理。
-        if not met["lunar"]:
-            lunar_h = 0
-        range_h = lunar_h if met["range"] else 0
+        # classic 风格农历与范围行始终显示；minimal 走 _apply_alt_geometry 提前返回。
+        range_h = lunar_h
         # 时间/日期间距：桌面 X11 下 86px 数字下降部低，gap 需≥8px 才不压日期。
         gap = 9 if small else 13
         # 左侧结构：时间 + spacer(gap) + 日期 + 农历（日期农历紧凑，只有一个 spacer）。
@@ -2009,12 +2028,6 @@ class WeatherOverlay(QWidget):
         # 天气列的三行仍按原日期/农历行区间定位，所以隐藏日期但保留天气时，
         # top 高度不能跟着塌掉；天气整体隐藏时才按剩余内容收紧卡片高度。
         weather_h = time_h + gap + date_h + lunar_h
-        # 温度焦点风格放大温度后，温度块高度可能超过「日期+农历」区间，
-        # 天气列需要额外高度容纳，否则温度/范围行溢出卡片被裁切。
-        if met["temp"] > 1.0:
-            temp_h_calc = max(30 if small else 42,
-                              int(round((30 if small else 42) * met["temp"])))
-            weather_h = max(weather_h, time_h + gap + temp_h_calc + range_h)
         top_h = max(left_h, weather_h) if show_weather else left_h
         # 四边距：内容区高度必须 == top 高度(top_h)，否则 QVBoxLayout 压缩浮层。
         # 大卡 156-(上11+下10)=135=top_h；小卡 120-(上13+下14)=93=top_h。
@@ -2060,9 +2073,6 @@ class WeatherOverlay(QWidget):
         # 即温度+范围两行占满日期+农历两行的 y 区间，右列与左列视觉齐平。
         # 大小卡用同一套相对定位，观感一致、只是字号按比例缩放。
         temp_h = 30 if small else 42
-        # 温度焦点风格把温度字号放大约 1.38 倍，框高同步撑开，避免字形被裁。
-        if met["temp"] > 1.0:
-            temp_h = max(temp_h, int(round(temp_h * met["temp"])))
         date_y = time_h + gap          # 日期行在 left 内的 y
         lunar_y = date_y + date_h      # 农历行在 left 内的 y
         temp_y = lunar_y + lunar_h - temp_h - range_h   # 温度块底部 = 农历底部
@@ -2103,8 +2113,7 @@ class WeatherOverlay(QWidget):
         # 墨迹到卡片边缘实测：大卡 上24/下11/右15，小卡 上22/下15/右16；
         # 故 margin = 48 - 该方向留白（右侧含 1px 像素坐标修正）。
         # 结果：大卡 上24/下37/右32，小卡 上26/下33/右31。不可拖动。
-        from PyQt5.QtWidgets import QApplication as _QA
-        scr = _QA.desktop().availableGeometry(self)
+        scr = QApplication.desktop().availableGeometry(self)
         if small:
             m_top, m_bottom, m_right = 26, 33, 31
         else:
@@ -2126,7 +2135,6 @@ class WeatherOverlay(QWidget):
         self.lbl_time.setGeometry(tx, off + ink_y, self.lbl_time.width(), time_h)
 
     def _tick(self):
-        from datetime import datetime
         # 启动兜底（磁盘直读，零 HTTP 依赖）：Qt 进程刚起时 HTTP 服务可能未就绪、
         # Rust 启动命令也可能在 TCP listen 前丢失，导致「开关开着但浮层不显示」。
         # 每 3 秒直读磁盘配置核对一次：enabled=true 但没显示就补显示；
@@ -2234,8 +2242,7 @@ class WeatherOverlay(QWidget):
                     w.deleteLater()
             self._rows = []
             week_cn = ["一", "二", "三", "四", "五", "六", "日"]
-            from datetime import date as _date
-            today = _date.today()
+            today = date.today()
             for i, d in enumerate(days[:7]):
                 lab = "今天" if i == 0 else ("明天" if i == 1 else "周" + week_cn[(today.weekday()+i) % 7])
                 ds = str(d.get("date", ""))[5:].replace("-", "/")
@@ -2277,7 +2284,6 @@ class WeatherOverlay(QWidget):
         if self._x11 is not None:
             return self._x11
         try:
-            import ctypes
             lib = ctypes.CDLL("libX11.so.6")
             lib.XOpenDisplay.restype = ctypes.c_void_p
             lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
@@ -2313,7 +2319,6 @@ class WeatherOverlay(QWidget):
             return None
         lib, dpy, _root = x
         try:
-            import ctypes
             if not getattr(lib, "_wmstate_ready", False):
                 lib.XInternAtom.restype = ctypes.c_ulong
                 lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
@@ -2355,7 +2360,6 @@ class WeatherOverlay(QWidget):
             return
         lib, dpy, root = x
         try:
-            import ctypes
             if not getattr(lib, "_below_ready", False):
                 lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
                                            ctypes.c_long, ctypes.c_void_p]
@@ -2421,7 +2425,6 @@ class WeatherOverlay(QWidget):
         if not x:
             return
         lib, dpy, root = x
-        import ctypes
         rr = ctypes.c_ulong(); cr = ctypes.c_ulong()
         rx = ctypes.c_int(); ry = ctypes.c_int()
         wx = ctypes.c_int(); wy = ctypes.c_int()
@@ -2458,7 +2461,6 @@ class WeatherOverlay(QWidget):
         （https://tianqi.qq.com/?province=广东&city=东莞&district=），
         不需要额外城市 ID；城市优先取实时天气快照，兜底取天气配置。
         """
-        from urllib.parse import quote
         cfg = getattr(self, "cfg", {}) or {}
         snap = getattr(self, "snap", {}) or {}
         admin = str(snap.get("admin") or cfg.get("admin") or "").strip()
@@ -2505,67 +2507,6 @@ class WinButton(QPushButton):
         else:
             p.drawLine(QPointF(cx - 5, cy - 5), QPointF(cx + 5, cy + 5))
             p.drawLine(QPointF(cx + 5, cy - 5), QPointF(cx - 5, cy + 5))
-
-
-class FovCheck(QWidget):
-    """自绘「自动更换」勾选框：勾严格画在方框内，避免系统主题把 ✓ 画出边界。"""
-
-    toggled = pyqtSignal(bool)
-
-    def __init__(self, text, c, parent=None):
-        super().__init__(parent)
-        self.text = text
-        self.c = c
-        self.checked = False
-        self.setFixedHeight(28)  # 与 tab 行同高，保持三页面版式一致
-        self.setCursor(Qt.PointingHandCursor)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
-
-    def isChecked(self):
-        return self.checked
-
-    def setChecked(self, v):
-        v = bool(v)
-        if v == self.checked:
-            return
-        self.checked = v
-        self.update()
-        self.toggled.emit(v)
-
-    def set_colors(self, c):
-        self.c = c
-        self.update()
-
-    def mouseReleaseEvent(self, e):
-        if e.button() == Qt.LeftButton and self.rect().contains(e.pos()):
-            self.setChecked(not self.checked)
-        super().mouseReleaseEvent(e)
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        h = self.height()
-        box = QRectF(0.5, (h - 14) / 2.0 + 0.5, 13.0, 13.0)
-        p.setBrush(QBrush(QColor(self.c["accent"]) if self.checked else QColor(self.c["surface"])))
-        p.setPen(QPen(QColor(self.c["accent"]) if self.checked else QColor(self.c["border"]), 1.2))
-        p.drawRoundedRect(box, 3, 3)
-        if self.checked:
-            # 对勾整体内缩在 13x13 方框内（x 3~10、y 4~9），不会越界。
-            pen = QPen(QColor("#ffffff"), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-            p.setPen(pen)
-            path = QPainterPath()
-            path.moveTo(box.left() + 3.2, box.top() + 6.8)
-            path.lineTo(box.left() + 5.6, box.top() + 9.0)
-            path.lineTo(box.left() + 10.0, box.top() + 4.0)
-            p.drawPath(path)
-        p.setPen(QColor(self.c["muted"]))
-        font = self.font()
-        font.setPixelSize(11)
-        p.setFont(font)
-        # 起点 17px（框 13 + 4 间隙），给 62px 宽的控件留出 45px 文字区，
-        # 「自动更换」四字 11px 正好放下不截字。
-        p.drawText(QRectF(17, 0, max(1, self.width() - 17), h),
-                   Qt.AlignVCenter | Qt.AlignLeft, self.text)
 
 
 class CheckIcon(QWidget):
@@ -2660,10 +2601,7 @@ class SettingsToggle(QWidget):
 
     def apply_colors(self, c):
         self.c = c
-        self.lab_title.setStyleSheet(
-            "QLabel#settitle { color:%s; background:transparent; font-size:12px; }" % c["text"])
-        self.lab_sub.setStyleSheet(
-            "QLabel#setsub { color:%s; background:transparent; font-size:11px; }" % c["muted"])
+        apply_row_labels(self, c)
         self.sw.set_colors(c)
         refresh_row_icon(self)
         self.update()
@@ -2827,12 +2765,9 @@ class SettingsSegment(QWidget):
         self._popup.setFixedSize(max(self.value_btn.width(), 96),
                                  row_h * len(self.options) + 10)
         pos = self.value_btn.mapToGlobal(QPoint(0, self.height() + 3))
-        win = self.window().frameGeometry()
+        x = _clamp_popup_x(pos.x(), self._popup.width(), self)
         screen = QApplication.desktop().availableGeometry(self)
         margin = 6
-        min_x = max(win.left(), screen.left()) + margin
-        max_x = min(win.right(), screen.right()) - self._popup.width() - margin
-        x = max(min_x, min(pos.x(), max_x)) if max_x >= min_x else pos.x()
         y = pos.y()
         if y + self._popup.height() > screen.bottom() - margin:
             y = self.value_btn.mapToGlobal(QPoint(0, 0)).y() - self._popup.height() - 3
@@ -2871,10 +2806,7 @@ class SettingsSegment(QWidget):
 
     def apply_colors(self, c):
         self.c = c
-        self.lab_title.setStyleSheet(
-            "QLabel#settitle { color:%s; background:transparent; font-size:12px; }" % c["text"])
-        self.lab_sub.setStyleSheet(
-            "QLabel#setsub { color:%s; background:transparent; font-size:11px; }" % c["muted"])
+        apply_row_labels(self, c)
         self.value_btn.setStyleSheet(
             "QPushButton#segvalue { background:transparent; border:0; "
             "color:%s; font-size:12px; padding:4px 2px; text-align:right; }"
@@ -3141,12 +3073,9 @@ class RoundedCombo(QComboBox):
             row_h = 26
         self._popup.setFixedSize(max(self.width(), 96), row_h * self.count() + 10)
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
-        win = self.window().frameGeometry()
+        x = _clamp_popup_x(pos.x(), self._popup.width(), self)
         screen = QApplication.desktop().availableGeometry(self)
         margin = 6
-        min_x = max(win.left(), screen.left()) + margin
-        max_x = min(win.right(), screen.right()) - self._popup.width() - margin
-        x = max(min_x, min(pos.x(), max_x)) if max_x >= min_x else pos.x()
         y = pos.y()
         # 下方空间不够则向上弹，与城市弹窗策略一致。
         if y + self._popup.height() > screen.bottom() - margin:
@@ -3180,10 +3109,7 @@ def _apply_settings_combo_colors(row, c):
     """字体行/字号行/位置行共用的标签与下拉配色。"""
     row.c = c
     refresh_row_icon(row)
-    row.lab_title.setStyleSheet(
-        "QLabel#settitle { color:%s; background:transparent; font-size:12px; }" % c["text"])
-    row.lab_sub.setStyleSheet(
-        "QLabel#setsub { color:%s; background:transparent; font-size:11px; }" % c["muted"])
+    apply_row_labels(row, c)
     # 0.2.81 设计稿：设置区下拉统一「值 ›」扁平外观（无边框），与分段值行一致。
     row.combo.setObjectName("setcombo")
     if not isinstance(row.combo.itemDelegate(), RightAlignDelegate):
@@ -3463,7 +3389,6 @@ class CitySetting(QWidget):
             self.list.hide()
             return
         try:
-            from urllib.parse import quote
             res = http_json("/citysearch?q=" + quote(q, safe=""))
         except Exception:
             res = []
@@ -3482,13 +3407,7 @@ class CitySetting(QWidget):
             x = pos.x() + (self.input.width() - self.list.width()) // 2
             # 弹窗比输入框宽，输入框又靠近设置窗口右边缘；直接居中会越界。
             # 先限制在设置窗口 + 屏幕可用区内，在不越界前提下尽量对输入框居中。
-            win = self.input.window().frameGeometry()
-            screen = QApplication.desktop().availableGeometry(self.input)
-            margin = 6
-            min_x = max(win.left(), screen.left()) + margin
-            max_x = min(win.right(), screen.right()) - self.list.width() - margin
-            if max_x >= min_x:
-                x = max(min_x, min(x, max_x))
+            x = _clamp_popup_x(x, self.list.width(), self.input)
             self.list.move(x, pos.y() - self.list.height() - 3)
             self.list.raise_()
             self.list.show()
@@ -3523,14 +3442,13 @@ class Gallery(QWidget):
         super().__init__()
         self.app = app
         self.items = []          # 全部壁纸，按最旧→今天
+        self._visible_cache = None  # visible() 结果缓存，items/view/fav 变化时失效
         self.view = "all"
         self.cur = 0
         # 每个视图各自记住选中的「壁纸 id」（不是列表位置）。
         # 全部壁纸与我的收藏是两个不同的列表，共用同一个 cur 位置会在切标签时
         # 指到另一张壁纸，导致预览与桌面壁纸乱跳。
         self.cur_id = {"all": None, "fav": None}
-        # 各视图是否有「已设置壁纸」记忆：切标签时缩略图定位到当前图还是回到顶部。
-        self._view_pick_found = {"all": False, "fav": False}
         # 缓存键用稳定的壁纸 id（enddate / local_xxx），不用列表序号 i：
         # 新壁纸插到最前会让所有 i 平移，用 i 作键每次刷新都得全清缓存。
         self.pix_cache = {}      # enddate -> QPixmap（大图原图）
@@ -3538,7 +3456,6 @@ class Gallery(QWidget):
         self.last_applied = -1
         self._suppress_apply = False
         self.applying = False
-        self.dark = False
         self.fatal_ticks = 0
         self.win_id = 0
         self._data_ready = False
@@ -3558,9 +3475,7 @@ class Gallery(QWidget):
         self.thumb_cards = []
         self.thumb_w = 92
         self.thumb_h = 52          # 当前行高，滚动时按它换算可见行
-        self.thumb_load_w = 184    # 后台按 2 倍宽度加载缩略图
         self._listen_tries = 0
-        self._fov_loaded = False
         self._ever_shown = False       # 首次显示走更长焦点宽限，避免刚打开就被误关
         self._blur_since = 0.0         # 首次判定失焦的时刻，需持续一段时间才 hide
         self._workarea_bottom = None   # (bottom, 采样时刻)，避免每次弹出都 fork xprop/wmctrl
@@ -3579,7 +3494,6 @@ class Gallery(QWidget):
         self._http_signals = HttpJsonSignals()
         self._http_signals.done.connect(self._on_set_wall_done)
         self._set_req_id = 0
-        self._set_inflight = False
         self._thumb_gen = 0           # 视图代数：切视图后旧任务结果作废
         self._thumb_inflight = set()  # 在途 key，防止重复提交同一张
         self.thumb_load_w = 192        # 设置页可能先于缩略图区请求同一份缓存
@@ -3763,43 +3677,12 @@ class Gallery(QWidget):
         # 日期已移到预览图左下角；信息行只在空收藏时用它显示引导文字。
         self.date.hide()
 
-        # 收藏自动更换：恢复旧版勾选框开关 + 紧凑时间下拉，选择即保存。
-        # 勾选框与时间框放在固定高度容器里，切换标签时信息行高度绝不变化。
-        self.fov_wrap = QWidget()
-        # 与 tab 按钮同高 28px：tab 行高取三者最大值，若勾选框 30px 会把
-        # 收藏页 tab 行撑高 2px、挤压 stage，导致三页面版式不一致。
-        self.fov_wrap.setFixedHeight(28)
-        hl = QHBoxLayout(self.fov_wrap)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(3)  # 与 tab 行一致，间距收窄腾给时间下拉加宽
-        self.fov_check = FovCheck("自动更换", self.c, self.fov_wrap)
-        self.fov_check.setObjectName("fovcheck")
-        # 收窄到 62px：三个 tab 按钮 + stretch + 自动更换(62) + 下拉(82) 必须
-        # 塞进 380px 可用宽；间距已由 5 收到 3 腾出 8px，刚好放得下 82px 下拉。
-        self.fov_check.setFixedWidth(62)
-        self.fovpreset = RoundedCombo(self.c)
-        self.fovpreset.setObjectName("fovpreset")
-        for text, interval, unit in FOV_PRESETS:
-            self.fovpreset.addItem(text, (interval, unit))
-        # 82px：实测「30分钟」在 12px 字体下 sizeHint 需 82px，64px 会把
-        # 收起态与展开列表截成「3…钟」（用户截图反馈）。
-        self.fovpreset.setFixedSize(82, 28)
-        self.fovpreset.hide()  # 默认未勾选，时间框隐藏
-        self._apply_fov_visibility(False)
-        # 0.2.81 最终版：收藏自动更换已全部收进「功能设置」，画廊信息行不再显示。
-        self.fov_wrap.hide()
-        self.fov_check.toggled.connect(self._save_fov)
-        self.fovpreset.currentIndexChanged.connect(self._save_fov)
-        hl.addWidget(self.fov_check)
-        hl.addWidget(self.fovpreset)
-
-        # 0.2.81：导航已移到底部，「自动更换」改挂信息行右侧（缩略图上方）。
+        # 0.2.81：收藏自动更换已全部收进「功能设置」，画廊信息行不再放勾选框。
         info = QHBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(9)
         info.addWidget(self.title, 1)
         info.addWidget(self.date)
-        info.addWidget(self.fov_wrap)
 
         self.thumb_area = ThumbScrollArea()
         self.thumb_area.setObjectName("thumbs")
@@ -3816,10 +3699,7 @@ class Gallery(QWidget):
         self.thumb_area.setWidget(self.thumb_host)
         # 初始就固定高度，与设置区一致：否则首次 _render 在 show() 之前跑，
         # viewport 还没布局，thumb_area 会被压到 69px，bar 高度跳变、stage 忽大忽小。
-        _avail = WIN_W - 2 * GUTTER
-        _tw = max(48, int((_avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
-        self._init_th = int(_tw * 9 / 16)
-        self.bar_content_h = self._init_th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6
+        _tw, self._init_th, self.bar_content_h = _thumb_metrics(WIN_W - 2 * GUTTER)
         self.thumb_area.setFixedHeight(self.bar_content_h)
         # 滚轮按整行吸附的步进（= 卡片高 + 行间距）；拖动仍走逐像素跟手。
         self.thumb_area._snap_step = self._init_th + THUMB_GAP
@@ -3842,11 +3722,8 @@ class Gallery(QWidget):
         # 与缩略图区严格同高：两者共用 bar 里同一行，高度必须一致，
         # 否则切到设置页时 bar 变高、stage 被压扁（预览图变小/只剩一条），
         # 切回时布局残留又让 stage 高度乱跳（大图空白）。
-        # 缩略图区高度 = th*3 + 间距 + 6，th 由视口宽按 16:9 算，固定值见下。
-        _avail = WIN_W - 2 * GUTTER
-        _tw = max(48, int((_avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
-        _th = int(_tw * 9 / 16)
-        self.bar_content_h = _th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6
+        # 与缩略图区共用 _thumb_metrics，保证两者严格同高。
+        _, _, self.bar_content_h = _thumb_metrics(WIN_W - 2 * GUTTER)
         self.settings_area.setFixedHeight(self.bar_content_h)
         self.settings_area.hide()
         self._build_settings()
@@ -3956,7 +3833,6 @@ class Gallery(QWidget):
             pass
 
     def apply_theme(self, dark, accent_override=None):
-        self.dark = dark
         c = dict(DARK if dark else LIGHT)
         # 0.2.89：深色面板走纯黑白灰，主题颜色设置在深色下无效。
         # 之前 DARK 板 accent 是蓝色 #3B8AF5，且主题色偏好会继续覆盖，
@@ -4021,10 +3897,6 @@ class Gallery(QWidget):
         """.format(**c))
         self.win_min.set_colors(c)
         self.win_close.set_colors(c)
-        if hasattr(self, "fov_check"):
-            self.fov_check.set_colors(c)
-        if hasattr(self, "fovpreset"):
-            self.fovpreset.setColors(c)  # 时间下拉自绘弹层随主题换色
         # 图片上的日期与壁纸名称：与右下角收藏心形同色（纯白），不加背景。
         # 注意：样式必须挂在父容器 stage 上。此前挂在 photo_date 上，
         # 而 photo_name 是它的兄弟节点、不在其子树内，Qt 选择器匹配不到，
@@ -4145,6 +4017,7 @@ class Gallery(QWidget):
             QTimer.singleShot(1500, self._load_data)
             return
         self.items = data.get("items", [])
+        self._visible_cache = None
         theme = data.get("theme", "light")
         # 0.2.89：后端 theme 是系统 gtk 主题，只作为「跟随系统」模式的依据，
         # 不能再直接 apply_theme 覆盖用户设定的 ui_mode。否则数据每 60s 过期
@@ -4170,18 +4043,19 @@ class Gallery(QWidget):
         self._loading = False
         self._data_ready = True
         self._data_ts = time.monotonic()
-        # 配置只在数据就绪时读一次；反复弹窗/切标签不再回填，
-        # 否则用户刚勾选的状态会被上一次的 HTTP 结果覆盖，看起来像勾选框消失。
-        if not self._fov_loaded:
-            self._fov_loaded = True
-            self._load_fov()
         self._render()
 
     def visible(self):
-        if self.view == "fav":
-            return [x for x in self.items if x.get("f")]
-        # 「每日壁纸」只显示必应壁纸；用户导入的本地壁纸仅出现在「我的收藏」。
-        return [x for x in self.items if not x.get("d", "").startswith("local_")]
+        # 单次渲染链路里会有十几处查询；items/view/fav 变化时才失效，
+        # 避免每次都对几百张做一遍列表推导（收藏多时是主要卡顿来源）。
+        if self._visible_cache is None:
+            if self.view == "fav":
+                self._visible_cache = [x for x in self.items if x.get("f")]
+            else:
+                # 「每日壁纸」只显示必应壁纸；本地壁纸仅出现在「我的收藏」。
+                self._visible_cache = [x for x in self.items
+                                       if not x.get("d", "").startswith("local_")]
+        return self._visible_cache
 
     def current_item(self):
         v = self.visible()
@@ -4212,29 +4086,9 @@ class Gallery(QWidget):
         self.cur_id[self.view] = v[self.cur].get("i")
 
     # ---------- 渲染 ----------
-    @staticmethod
-    def _days_ago_prefix(enddate):
-        """按壁纸真实日期算「今天/N 天前」前缀；日期无效时回退为空天数。"""
-        try:
-            if len(enddate) < 8:
-                return ""
-            y, m, d = int(enddate[:4]), int(enddate[4:6]), int(enddate[6:8])
-            days = (date.today() - date(y, m, d)).days
-        except (ValueError, TypeError):
-            return ""
-        if days <= 0:
-            return "今天 · "
-        if days == 1:
-            return "1 天前 · "
-        return "%d 天前 · " % days
-
     def _build_settings(self):
         c = self.c
         # 读取当前配置
-        try:
-            daily = http_json("/dailymode") or {}
-        except Exception:
-            daily = {}
         try:
             wx = http_json("/weathercfg") or {}
         except Exception:
@@ -4279,9 +4133,6 @@ class Gallery(QWidget):
         self.set_freq = SettingsComboRow(
             "更换频率", "收藏壁纸的更换间隔", freq_opts, cur_freq, c)
         self.set_freq.changed.connect(self._on_fav_freq_change)
-        self.set_daily = SettingsToggle(
-            "每日壁纸", "每天自动换成必应当天壁纸", daily.get("enabled", True), c)
-        self.set_daily.toggled.connect(self._on_daily_toggle)
         self.set_pause = SettingsToggle(
             "智能暂停", "窗口最大化时暂停壁纸轮换", sp.get("enabled", False), c)
         self.set_pause.toggled.connect(self._on_smart_pause_toggle)
@@ -4328,10 +4179,7 @@ class Gallery(QWidget):
         # 界面按用户要求：上为正、下为负（+5 表示上移，-5 表示下移）。
         pos_opts = [(v, ("+%d" % -v) if v < 0 else ("-%d" % v) if v > 0 else "适中")
                     for v in TIME_OFFSET_VALUES]
-        cur_scale = _clamp_int((wx.get("time_font_scale") or {}).get(self._font_key, 100),
-                               100, TIME_SCALE_MIN, TIME_SCALE_MAX)
-        cur_offset = _clamp_int((wx.get("time_font_offset") or {}).get(self._font_key, 0),
-                                0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        cur_scale, cur_offset = _time_style(wx, self._font_key)
         self.set_font_scale = SettingsComboRow(
             "时间字号", "当前字体的数字大小", scale_opts, cur_scale, c, wheel=True)
         self.set_font_scale.changed.connect(self._on_font_scale_change)
@@ -4369,7 +4217,6 @@ class Gallery(QWidget):
                 (self.set_source, "set_wallpaper"),
                 (self.set_mode, "set_shuffle"),
                 (self.set_freq, "set_clock"),
-                (self.set_daily, "set_wallpaper"),
                 (self.set_pause, "set_pause"),
             ]),
             ("时钟天气", [
@@ -4428,14 +4275,32 @@ class Gallery(QWidget):
         if hasattr(self, "_prefs"):
             self._prefs[key] = value
 
-    def _sync_wallpaper_settings_visibility(self):
-        """壁纸仓库=每日壁纸时隐藏更换方式/更换频率/每日壁纸开关。
+    def _effective_source(self):
+        """当前生效的壁纸模式，以底部 tab 的实际视图为准。
 
-        每日壁纸即每日自动换；更换方式与更换频率只对「我的收藏」轮播生效。
+        底部「每日壁纸 / 我的收藏」与设置页「壁纸仓库」是同一模式的两个入口。
+        在设置页时(self.view=='settings')尚未离开画廊，用进入前的视图判断；
+        否则用户只是在画廊切了 tab，进设置页却按旧偏好显示，表现为
+        「更换方式/更换频率偶尔出现、偶尔不显示」。
         """
-        src = getattr(self.set_source, "value", "daily") or "daily"
+        v = getattr(self, "view", "all")
+        if v == "settings":
+            v = getattr(self, "_view_before_settings", "all")
+        return "favorite" if v == "fav" else "daily"
+
+    def _sync_wallpaper_settings_visibility(self, source=None):
+        """按当前生效模式显示/隐藏更换方式、更换频率。
+
+        每日壁纸只有每天换最新一张这一个模式 → 隐藏这两项；
+        我的收藏才需要轮播方式/频率 → 显示。
+        下拉回显与显隐同源，避免两个入口各自记忆导致不同步。
+        source 显式传入时以它为准（设置页点「壁纸仓库」下拉的场景）。
+        """
+        src = source or self._effective_source()
         fav = src == "favorite"
-        for w in (self.set_mode, self.set_freq, self.set_daily):
+        if getattr(self.set_source, "value", None) != src:
+            self.set_source.set_value(src)
+        for w in (self.set_mode, self.set_freq):
             w.setVisible(fav)
         for head in getattr(self, "_group_headers", ()):
             if head.text() == "壁纸设置":
@@ -4443,14 +4308,12 @@ class Gallery(QWidget):
                 break
 
     def _on_source_change(self, val):
+        # 只更新壁纸设置（来源偏好 + 更换方式/频率显隐），不跳转栏目、不换壁纸。
+        # 切画廊是底部 tab 的职责；在这里 switch_view 会把用户从设置页带走，
+        # 且连带恢复该视图壁纸，与「只改设置」的意图不符。
         self._save_pref("wallpaper_source", val)
-        self._sync_wallpaper_settings_visibility()
-        # 等同于点底部「每日壁纸 / 我的收藏」：切到对应视图、恢复该视图记忆的
-        # 壁纸与每日开关状态。旧实现只存偏好不切图，用户看到的还是另一仓库的图。
-        target = "fav" if val == "favorite" else "all"
-        if self.view != target:
-            self.switch_view(target)
-        self.toast("已切换到%s" % ("我的收藏" if val == "favorite" else "每日壁纸"))
+        self._sync_wallpaper_settings_visibility(val)
+        self.toast("壁纸图库已设为%s" % ("我的收藏" if val == "favorite" else "每日壁纸"))
 
     def _on_fav_mode_change(self, val):
         self._save_pref("fav_mode", val)
@@ -4523,14 +4386,6 @@ class Gallery(QWidget):
             self.apply_theme(dark, None if dark else accent)
         except Exception:
             pass
-
-    def _on_daily_toggle(self, on):
-        try:
-            http_json("/dailymode/set?enabled=%d" % (1 if on else 0))
-        except Exception:
-            pass
-        # 开启会立即切当日壁纸（后台线程），关闭只保持当前壁纸不动。
-        self.toast("正在切换到当日壁纸" if on else "每日壁纸已关闭，保持当前壁纸")
 
     def _on_smart_pause_toggle(self, on):
         try:
@@ -4641,10 +4496,7 @@ class Gallery(QWidget):
         set_val(self.set_size, wx.get("size", "big"))
         set_val(self.set_pos, wx.get("position", "top-right"))
         set_val(self.set_time_font, key)
-        sm = _clamp_int((wx.get("time_font_scale") or {}).get(key, 100),
-                        100, TIME_SCALE_MIN, TIME_SCALE_MAX)
-        om = _clamp_int((wx.get("time_font_offset") or {}).get(key, 0),
-                        0, TIME_OFFSET_MIN, TIME_OFFSET_MAX)
+        sm, om = _time_style(wx, key)
         set_val(self.set_font_scale, sm)
         set_val(self.set_font_pos, om)
         # 开关类用 setOn 同步
@@ -4716,7 +4568,6 @@ class Gallery(QWidget):
         self.toast("当前字体位置：%s" % label)
 
     def _on_city_picked(self, name, admin, lat, lon):
-        from urllib.parse import quote
         qs = "city=%s&admin=%s&lat=%s&lon=%s" % (
             quote(name, safe=""), quote(admin, safe=""), lat, lon)
         try:
@@ -4784,7 +4635,6 @@ class Gallery(QWidget):
         self.tab_fav.setChecked(False)
         self.tab_set.setChecked(True)
         self._sync_tab_icons()
-        self.fov_wrap.hide()
         self.thumb_area.hide()
         self.settings_area.show()
         # 去掉「功能设置」标题行：三页面统一把 title 压到 0，
@@ -4840,8 +4690,6 @@ class Gallery(QWidget):
             self.set_size.set_value(wx.get("size", "big"))
             self.set_pos.set_value(wx.get("position", "top-right"))
             self.set_city.set_city(wx.get("city", ""))
-            daily = http_json("/dailymode") or {}
-            self.set_daily.set_on(daily.get("enabled", True))
             sp = http_json("/smartpause") or {}
             self.set_pause.set_on(sp.get("enabled", False))
             # 0.2.81 新增偏好回填
@@ -4854,6 +4702,7 @@ class Gallery(QWidget):
                 w.set_value(prefs.get(key, w.value))
             self.set_city_auto.set_on(prefs.get("city_auto", True))
             self.set_city.setEnabled(not self.set_city_auto.on)
+            # 显隐以实际视图为准，不用 /prefs 回填值（后者可能滞后于底部 tab）。
             self._sync_wallpaper_settings_visibility()
         except Exception:
             pass
@@ -4895,8 +4744,6 @@ class Gallery(QWidget):
         self.cur_wall_card.hide()
         self.settings_area.setFixedHeight(getattr(self, "bar_content_h", 170))
         v = self.visible()
-        # 收藏自动更换的设置项已在功能设置页，画廊不再显示「自动更换 + 时间」。
-        self.fov_wrap.hide()
         self.tab_all.setChecked(self.view == "all")
         self.tab_fav.setChecked(self.view == "fav")
         self.tab_set.setChecked(False)
@@ -4979,6 +4826,7 @@ class Gallery(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         self.thumb_cards = []
+        self._card_by_key = {}
 
     def _thumb_avail_width(self):
         """缩略图区可用宽度的稳定来源。
@@ -4998,15 +4846,12 @@ class Gallery(QWidget):
         v = self.visible()
         # 每行固定 4 张，宽度按 4 列平分可用宽度；缩略图固定四行，纵向滚动。
         # 宽度用稳定常量，不用未布局的 viewport（见 _thumb_avail_width）。
-        avail = self._thumb_avail_width()
-        tw = max(48, int((avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
-        th = int(tw * 9 / 16)
+        tw, th, content_h = _thumb_metrics(self._thumb_avail_width())
         self.thumb_w = tw
         self.thumb_h = th
         self.thumb_load_w = max(96, tw * 2)   # 后台按 2 倍分辨率加载，视觉无损
         # 四行内容固定高，与设置区严格一致；内容超出时纵向滚动。
-        self.thumb_area.setFixedHeight(getattr(self, "bar_content_h",
-                                                th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6))
+        self.thumb_area.setFixedHeight(getattr(self, "bar_content_h", content_h))
         cards = []
         # 弹窗只建占位卡片（pm=None 画底色）。每次重绘递增 gen，
         # 切视图后旧任务的结果一律丢弃，避免回填到错卡片。
@@ -5038,6 +4883,9 @@ class Gallery(QWidget):
         for k, card in enumerate(cards):
             self.thumb_layout.addWidget(card, k // THUMB_COLS, k % THUMB_COLS)
         self.thumb_cards = [c for c in cards if isinstance(c, ThumbCard)]
+        # 后台结果按 key 回填：索引化后从 O(n²) 线性扫描降为 O(1) 定位。
+        self._card_by_key = {key: c for c in self.thumb_cards
+                             for key in [c.property("it").get("key", "")] if key}
         # 只提交视口附近的加载任务，收藏上百张也不会一次性读几百 MB 原图。
         self._ensure_thumb_tasks()
         QTimer.singleShot(0, self._scroll_cur_thumb)
@@ -5080,13 +4928,12 @@ class Gallery(QWidget):
         if pm.isNull():
             return
         self.thumb_cache[key] = pm
-        for card in self.thumb_cards:
+        card = self._card_by_key.get(key)
+        if card is not None:
             it = card.property("it") or {}
-            if it.get("key") == key:
-                it["pm"] = pm
-                card.setProperty("it", it)
-                card.apply(pm, it.get("active", False), it.get("fav", False), self.c)
-                break
+            it["pm"] = pm
+            card.setProperty("it", it)
+            card.apply(pm, it.get("active", False), it.get("fav", False), self.c)
         # 设置页紧凑卡与壁纸库共用同一份缩略图缓存；回填后补齐那张卡。
         if (getattr(self, "view", None) == "settings"
                 and getattr(self, "_cwc_key", None) == key
@@ -5117,10 +4964,21 @@ class Gallery(QWidget):
         view_h = self.thumb_area.viewport().height()
         rows_in_view = max(1, (view_h + row_h - 1) // row_h)
         if first <= row < first + rows_in_view:
+            self._scroll_retry = 0
             return   # 已经能看到：保持原位，点缩略图设壁纸不跳动
         # 只滚到「刚好能看到」：在上方就让它当第一行，在下方就当最后一行。
         target = row if row < first else row - rows_in_view + 1
         bar.setValue(max(0, min(int(target * row_h), bar.maximum())))
+        # 0.2.90：切标签后首次 _render 走 QTimer(0)，此时 thumb_layout 尚未完成
+        # 布局，bar.maximum() 还停留在上一视图的小值（甚至 0）。收藏上百张时
+        # 目标行被 clamp 到顶部，缩略图定位不到当前壁纸；每日壁纸只有几行看不出。
+        # 布局稳定后 maximum 才反映真实内容高度，延迟重试直到目标行真正可见。
+        now_first = int(bar.value() // row_h)
+        if not (now_first <= row < now_first + rows_in_view):
+            tries = getattr(self, "_scroll_retry", 0)
+            if tries < 12:
+                self._scroll_retry = tries + 1
+                QTimer.singleShot(60, self._scroll_cur_thumb)
 
     def _on_thumb_click(self, k):
         if 0 <= k < len(self.visible()):
@@ -5132,7 +4990,6 @@ class Gallery(QWidget):
         """从「我的收藏」末尾的 + 框调用 deepin 系统原生文件管理器一次多选导入。"""
         def do_import(paths):
             try:
-                from urllib.parse import quote
                 qs = "&".join("path=" + quote(p, safe="") for p in paths)
                 with urllib.request.urlopen(BASE + "/import?" + qs, timeout=60) as r:
                     res = json.loads(r.read().decode("utf-8"))
@@ -5404,14 +5261,11 @@ class Gallery(QWidget):
             return
         # 与 _render_thumbs 用同一个稳定宽度：首次渲染已按真实宽度建卡，
         # 这里算出的 tw 必然相同，直接短路返回，不再二次重排/缩放图片造成卡顿。
-        avail = self._thumb_avail_width()
-        tw = max(48, int((avail - (THUMB_COLS - 1) * THUMB_GAP) / THUMB_COLS))
-        th = int(tw * 9 / 16)
+        tw, th, content_h = _thumb_metrics(self._thumb_avail_width())
         if tw == self.thumb_w:
             return
         self.thumb_w = tw
-        self.thumb_area.setFixedHeight(getattr(self, "bar_content_h",
-                                                th * THUMB_ROWS + THUMB_GAP * (THUMB_ROWS - 1) + 6))
+        self.thumb_area.setFixedHeight(getattr(self, "bar_content_h", content_h))
         for k, card in enumerate(self.thumb_cards):
             it = v[k] if k < len(v) else {}
             # 只重缩放已缓存的图，不触发下载（尺寸变化走轻量路径，避免卡顿）。
@@ -5512,8 +5366,6 @@ class Gallery(QWidget):
         if nxt is not None and nxt != self.cur:
             self.cur = nxt
             self._remember_cur()
-            # 用箭头主动选图后，缩略图应跟随当前壁纸居中。
-            self._view_pick_found[self.view] = True
             self._render()
             QTimer.singleShot(0, self._scroll_cur_thumb)
 
@@ -5576,6 +5428,12 @@ class Gallery(QWidget):
             # 用户「之前设置的是每日壁纸就显示每日壁纸、是收藏就显示收藏」。
             self._view_before_settings = self.view
         self.view = v
+        self._visible_cache = None
+        # 底部 tab 切「每日壁纸/我的收藏」后，立即按目标视图刷新功能设置页的
+        # 更换方式/更换频率显隐；否则显隐停留在上次 /prefs 回填的旧值，
+        # 出现「切到每日壁纸却仍显示轮播设置 / 切到收藏却不显示」的偶发错位。
+        if v in ("all", "fav"):
+            self._sync_wallpaper_settings_visibility()
         # 设置视图不动壁纸选中项、不改桌面壁纸；返回时恢复原视图的选中项与样式。
         if v != "settings":
             self._restore_cur()
@@ -5584,7 +5442,7 @@ class Gallery(QWidget):
         # 有记忆 → 定位到那张并触发 /set 真的换桌面壁纸；
         # 没记忆 → 只切画廊，不换壁纸（抑制这次 _render 触发的 apply_current）。
         if v in ("all", "fav"):
-            self._view_pick_found[v] = bool(self._switch_restore_wallpaper(v))
+            self._switch_restore_wallpaper(v)
         self._render()
 
     def _switch_restore_wallpaper(self, view):
@@ -5648,6 +5506,7 @@ class Gallery(QWidget):
         for x in self.items:
             if x.get("i") == idx:
                 x["f"] = fav
+        self._visible_cache = None
         # 收藏增删会改变收藏视图的成员，按 id 重新定位，避免位置对不上壁纸。
         self._restore_cur()
         self._render()
@@ -5657,51 +5516,6 @@ class Gallery(QWidget):
         it = self.current_item()
         if it and it.get("s"):
             QDesktopServices.openUrl(QUrl(it["s"]))
-
-    def _apply_fov_visibility(self, enabled):
-        """勾选自动更换后才显示时间框；边框随勾选态切换以呼应左侧勾选框。"""
-        self.fovpreset.setVisible(enabled)
-        self.fovpreset.setProperty("on", "true" if enabled else "false")
-        self.fovpreset.style().unpolish(self.fovpreset)
-        self.fovpreset.style().polish(self.fovpreset)
-
-    def _save_fov(self, *_):
-        """勾选框控制开关、下拉只选时间；任一变化都立即落盘，无「保存」按钮。"""
-        enabled = self.fov_check.isChecked()
-        self._apply_fov_visibility(enabled)
-        data = self.fovpreset.currentData()
-        interval, unit = data if data else (30, "min")
-        try:
-            http_json("/favcfg/set?enabled=%d&interval=%d&unit=%s" %
-                      (1 if enabled else 0, interval, unit))
-        except Exception:
-            pass
-
-    def _load_fov(self):
-        try:
-            cfg = http_json("/favcfg")
-        except Exception:
-            return
-        unit = cfg.get("unit", "min")
-        interval = int(cfg.get("interval", 0) or 0)
-        if unit == "day":
-            # 兼容旧「天」配置：折算成小时后归入系统预设（1小时）
-            unit, interval = "hour", 1
-        key = (0, unit) if unit in ("login", "wake") else (interval, unit)
-        idx = next((i for i, p in enumerate(FOV_PRESETS) if p[1:] == key), -1)
-        if idx < 0:
-            idx = 5  # 30分钟
-        # 先断开两个信号，避免加载配置时误写回后端
-        try:
-            self.fov_check.toggled.disconnect(self._save_fov)
-            self.fovpreset.currentIndexChanged.disconnect(self._save_fov)
-        except TypeError:
-            pass
-        self.fovpreset.setCurrentIndex(idx)
-        self.fov_check.setChecked(bool(cfg.get("enabled")))
-        self._apply_fov_visibility(bool(cfg.get("enabled")))
-        self.fov_check.toggled.connect(self._save_fov)
-        self.fovpreset.currentIndexChanged.connect(self._save_fov)
 
     def apply_current(self):
         # 切标签但目标模式没有记忆时，只切画廊不换壁纸：消费掉抑制标志。
@@ -5719,7 +5533,6 @@ class Gallery(QWidget):
         # 放到线程池执行，切页/滚轮切换不再卡 UI；结果回主线程再更新状态。
         self._set_req_id += 1
         rid = self._set_req_id
-        self._set_inflight = True
         self._last_set_req_idx = it.get("i")
         self._http_pool.start(HttpJsonTask(
             "/set/%d?quiet=1&view=%s" % (it.get("i"), self.view),
@@ -5730,7 +5543,6 @@ class Gallery(QWidget):
         if req_id != self._set_req_id:
             return
         self.applying = False
-        self._set_inflight = False
         if ok:
             v = self.visible()
             now = v[self.cur] if 0 <= self.cur < len(v) else None
@@ -5819,8 +5631,12 @@ class Gallery(QWidget):
             if self.view != "settings":
                 self._remember_cur()
             self.view = view
+            self._visible_cache = None
             if view != "settings":
                 self._restore_cur()
+            # 与底部 tab 切换一致：视图变了就同步设置页显隐/下拉回显。
+            if view in ("all", "fav") and hasattr(self, "set_source"):
+                self._sync_wallpaper_settings_visibility()
         # 数据里已同时包含全部/收藏，切标签不需要重新 HTTP 拉取或清空图片缓存。
         # 只有数据过期（>60s）或尚未就绪才刷新，减少首次弹出的等待。
         stale = not self._data_ready or (time.monotonic() - self._data_ts > 60)
@@ -5834,17 +5650,8 @@ class Gallery(QWidget):
         # 托盘唤起时把选中项对准当前桌面壁纸；这样 _render 触发的 apply_current
         # 不会把壁纸改成「该视图上次选中的那张」。仅当目标视图包含这张壁纸时
         # 才定位（收藏视图里没有它时保持视图自己的记忆项，不乱跳）。
-        if view in ("all", "fav"):
-            # 首次打开（不是点标签切过来）也要知道该视图是否设过壁纸。
-            try:
-                picks = http_json("/viewpick") or {}
-                key = "fav" if view == "fav" else "daily"
-                self._view_pick_found[view] = int(picks.get(key, -1)) >= 0
-            except Exception:
-                pass
         if cur_wall_id >= 0 and view != "settings":
-            self._view_pick_found[view] = (bool(self._focus_wallpaper(cur_wall_id))
-                                           or self._view_pick_found.get(view, False))
+            self._focus_wallpaper(cur_wall_id)
         if view in ("all", "fav"):
             QTimer.singleShot(0, self._scroll_cur_thumb)
         # 直接定位 + 显示，不再用 60ms 延迟等 WM：无框窗口 frame 偏移固定，
@@ -6000,7 +5807,12 @@ class Gallery(QWidget):
     def eventFilter(self, obj, e):
         # 0.2.89：导航 hover 时图标跟文字一起响应。QSS 的 #tab:hover 只改
         # 文字颜色，QIcon 不会变色，这里在 Enter/Leave 时换上同色重染的图标。
-        if obj in (self.tab_all, self.tab_fav, self.tab_set):
+        # 构造期 titlebar 装了事件过滤器后、tab 尚未创建时就会收到事件，
+        # 此时直接访问 self.tab_all 会抛 AttributeError 并把 PyQt 事件循环打崩
+        # （面板进程 core dump，表现为点托盘打不开面板）。先判存在再比较。
+        _tabs = (getattr(self, "tab_all", None), getattr(self, "tab_fav", None),
+                 getattr(self, "tab_set", None))
+        if None not in _tabs and obj in _tabs:
             if e.type() == QEvent.Enter:
                 obj._hovered = True
                 if not obj.isChecked():
@@ -6010,6 +5822,10 @@ class Gallery(QWidget):
                 if not obj.isChecked():
                     obj.setIcon(self._tab_icon_for(obj))
         if obj is self.titlebar:
+            # 构造期：titlebar 装了过滤器后、窗口按钮/定时器尚未创建，
+            # 此时事件进来访问 win_min 等会 AttributeError 打崩事件循环。
+            if not hasattr(self, "_title_btn_timer"):
+                return super().eventFilter(obj, e)
             # 鼠标在标题栏：显出窗口按钮并重启收起定时器。
             if e.type() in (QEvent.MouseMove, QEvent.Enter):
                 self.win_min.show()
