@@ -41,7 +41,7 @@ from PyQt5.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
     QScrollArea, QGraphicsDropShadowEffect, QComboBox, QFrame, QGridLayout,
     QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QSpacerItem,
-    QStyledItemDelegate,
+    QStyledItemDelegate, QFileDialog,
 )
 from PyQt5.QtNetwork import QTcpServer, QHostAddress
 
@@ -955,11 +955,16 @@ class NativeFileDialog(QObject):
     def _create_and_show(self):
         out, err = self._call(self.MGR, self.MGR_IF + ".createDialog", "'%s'" % self.key)
         if not out:
-            self._finish(None, "创建原生对话框失败：%s" % err)
+            self._fallback_dialog("创建原生对话框失败：%s" % err)
             return
         self.dialog_path = self._gv(out)
         # Qt QFileDialog::FileMode: ExistingFiles = 3（多选文件）
         self._call(self.dialog_path, self.DLG_IF + ".setFileMode", "3")
+        # 必须显式 setAcceptMode(AcceptOpen=0)：deepin 的 statusbar 按钮栏
+        # （确认/取消）由 setAcceptMode 触发 setMode(kOpen) 才渲染；
+        # 只调 setFileMode 弹出来的是纯文件管理器窗口，底部没有确认按钮。
+        self._call(self.dialog_path, "org.freedesktop.DBus.Properties.Set",
+                   "'%s'" % self.DLG_IF, "'acceptMode'", "<0>")
         self._call(self.dialog_path, self.DLG_IF + ".setWindowTitle", "'%s'" % "选择本地壁纸（可多选）")
         self._call(self.dialog_path, self.DLG_IF + ".setAllowMixedSelection", "false")
         # 设置文件类型过滤（nameFilters 是 DBus property）
@@ -1000,6 +1005,28 @@ class NativeFileDialog(QObject):
         if not m:
             return []
         return re.findall(r"'([^']*)'", m.group(1))
+
+    def _fallback_dialog(self, err=""):
+        """deepin 原生对话框不可用时的兜底：Qt 标准 QFileDialog。
+
+        原生对话框依赖文件管理器的私有 DBus 接口，系统大版本升级后可能改名或移除。
+        标准对话框是 Qt 自带实现，不依赖 deepin 接口，外观朴素但选图功能不丢。
+        """
+        self._done = True
+        self._cleanup()
+        if err:
+            print("[lithescape] %s；改用 Qt 标准文件对话框" % err,
+                  file=sys.stderr, flush=True)
+        parent = self.parent() if isinstance(self.parent(), QWidget) else None
+        try:
+            files, _ = QFileDialog.getOpenFileNames(
+                parent, "选择本地壁纸（可多选）", "",
+                "图片 (*.jpg *.jpeg *.png *.bmp *.webp)")
+        except Exception as e:
+            print("[lithescape] 标准文件对话框失败：%s" % e,
+                  file=sys.stderr, flush=True)
+            files = []
+        self._finish(list(files) if files else None)
 
     def _finish(self, paths, err=""):
         self._done = True

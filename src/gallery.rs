@@ -256,6 +256,11 @@ fn spawn_qt_gallery(port: u16) -> bool {
             Some(s) => s,
             None => return false,
         };
+        // 未来系统若切到纯 Wayland 会话（Treeland），xcb 插件需依赖 XWayland。
+        // 留一条父进程日志，便于一眼判断画廊起不来是会话类型还是别的原因。
+        if std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland" {
+            eprintln!("[warn] Wayland 会话：画廊使用 xcb 插件，需 XWayland；面板打不开请切 X11 会话");
+        }
         use std::process::Stdio;
         std::process::Command::new("python3")
             .arg(&script)
@@ -264,6 +269,10 @@ fn spawn_qt_gallery(port: u16) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // 系统升级加固：外部注入的 QT_QPA_PLATFORM_PLUGIN_PATH / QT_PLUGIN_PATH
+            // 可能指向系统 Qt6 插件目录，PyQt5 加载错 ABI 的 libqxcb.so 会直接崩溃。
+            .env_remove("QT_QPA_PLATFORM_PLUGIN_PATH")
+            .env_remove("QT_PLUGIN_PATH")
             // deepin 会话里 QT_QPA_PLATFORM="dxcb;xcb"，但 pip 装的 PyQt5 自带
             // Qt 插件目录只有 libqxcb.so，没有 dxcb → Qt 启动即报
             // "Could not find the Qt platform plugin dxcb" 并退出，表现为
@@ -919,6 +928,21 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 本地壁纸去重键：把路径规范化成唯一字符串。canonicalize 解析符号链接与
+/// `.`/`..`，同一文件的不同写法得到同一个 key；文件可能已被删，失败时退回
+/// 原路径字符串。大小写不折叠（Linux 文件系统区分大小写）。
+fn canonical_file_key_path(path: &Path) -> String {
+    match std::fs::canonicalize(path) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// 从收藏项的 image_url（file://...）取出规范化去重键。
+fn canonical_file_key(url: &str) -> String {
+    canonical_file_key_path(Path::new(url.strip_prefix("file://").unwrap_or(url)))
+}
+
 /// 导入本地图片为壁纸：复制到壁纸目录 + 画廊缓存，加入历史归档与收藏。
 /// enddate 用 local_<毫秒时间戳> 保证唯一（与必应 YYYYMMDD 不冲突）。
 /// 批量导入本地壁纸，返回 (是否全部成功, 提示, 每个新壁纸的 index 列表)。
@@ -936,9 +960,23 @@ fn import_local(raw_paths: &[String]) -> (bool, String, Vec<i32>) {
         .unwrap_or(0);
     let mut items: Vec<crate::config::HistoryItem> = Vec::new();
     let mut errs: Vec<String> = Vec::new();
+    let mut dup_count = 0usize;
+    // 已有收藏的图片路径集合：本地壁纸按路径判重（enddate 每次导入都不同，
+    // 按 enddate 去重等于没去重）。canonicalize 抹掉 ./ 与符号链接差异。
+    let favs_existing = crate::config::load_favorites();
+    let mut seen: Vec<String> = favs_existing.iter()
+        .filter(|h| h.image_url.starts_with("file://"))
+        .map(|h| canonical_file_key(&h.image_url))
+        .collect();
 
     for (offset, raw_path) in raw_paths.iter().enumerate() {
         let path = PathBuf::from(url_decode(raw_path));
+        // 同一张图重复导入：按规范化路径判重，命中就跳过，不生成新的 local_ id。
+        let key = canonical_file_key_path(&path);
+        if seen.iter().any(|k| k == &key) {
+            dup_count += 1;
+            continue;
+        }
         if !path.is_file() {
             errs.push(format!("{}：文件不存在", path.file_name().unwrap_or_default().to_string_lossy()));
             continue;
@@ -983,10 +1021,18 @@ fn import_local(raw_paths: &[String]) -> (bool, String, Vec<i32>) {
             meta,
             image_url: format!("file://{}", path.display()),
         });
+        // 同批里再选到同一文件也跳过（key 已规范化，符号链接/相对写法同样命中）。
+        seen.push(key);
     }
 
     if items.is_empty() {
-        let detail = if errs.is_empty() { "没有可用图片".to_string() } else { errs.join("；") };
+        let detail = if dup_count > 0 {
+            format!("{} 张已在收藏中", dup_count)
+        } else if errs.is_empty() {
+            "没有可用图片".to_string()
+        } else {
+            errs.join("；")
+        };
         return (false, detail, vec![]);
     }
 
@@ -1016,10 +1062,15 @@ fn import_local(raw_paths: &[String]) -> (bool, String, Vec<i32>) {
         })
         .collect();
 
-    let msg = if errs.is_empty() {
-        format!("已导入 {} 张本地壁纸", added)
+    let dup_msg = if dup_count > 0 {
+        format!("，{} 张已存在跳过", dup_count)
     } else {
-        format!("已导入 {} 张，{} 张失败：{}", added, errs.len(), errs.join("；"))
+        String::new()
+    };
+    let msg = if errs.is_empty() {
+        format!("已导入 {} 张本地壁纸{}", added, dup_msg)
+    } else {
+        format!("已导入 {} 张，{} 张失败：{}{}", added, errs.len(), errs.join("；"), dup_msg)
     };
     (true, msg, indexes)
 }
@@ -1358,6 +1409,19 @@ mod tests {
                    "收藏文件只写一次");
         assert!(body.contains("base_millis + offset as u128"),
                 "同批多张须用递增 id 防 enddate 碰撞");
+        // 0.2.91：本地壁纸按图片路径去重，防止同一文件重复导入产生多条收藏。
+        assert!(body.contains("canonical_file_key_path(&path)"),
+                "本地壁纸须按规范化路径算去重键");
+        assert!(body.contains("seen.iter().any(|k| k == &key)"),
+                "已有收藏中同路径须跳过，避免重复收藏");
+        assert!(body.contains("seen.push(key)"),
+                "同批导入须登记新 key，防止本批内重复");
+        assert!(body.contains("dup_count"), "跳过重复时须计数并提示");
+        // 辅助函数本身要存在，否则上面的调用无法编译/生效。
+        let helpers = &src[src.find("fn canonical_file_key_path(").unwrap()
+                          ..src.find("/// 导入本地图片").unwrap()];
+        assert!(helpers.contains("std::fs::canonicalize"),
+                "去重键须 canonicalize 抹平 ./ 与符号链接差异");
     }
 
     #[test]
@@ -1450,7 +1514,7 @@ mod tests {
             "class AddThumbCard", "def _import_local", "class NativeFileDialog",
             "class StoryButton", "self.photo_story.clicked.connect(self.open_story)",
             "bool(it.get(\"s\")) and not is_local", "QFontMetricsF", "br.center()",
-            "gdbus", "monitor", "selectedFiles",
+            "gdbus", "monitor", "selectedFiles", "QFileDialog", "_fallback_dialog",
             "self.win_min.clicked.connect(self.hide)",
             "def show_gallery", "def focusOutEvent", "def _check_focus",
             "self._ever_shown", "self._blur_since", "QCursor.pos()",
@@ -1654,6 +1718,13 @@ mod tests {
         // 字号变大时框高联动，避免切底
         assert!(qt.contains("self._time_offset = offset"));
         assert!(qt.contains("h = m[1] + top_h + m[3]"));
+        // 原生文件对话框必须显式 setAcceptMode(AcceptOpen)，否则 deepin
+        // statusbar 的确认/取消按钮栏不会渲染（只弹纯文件管理器窗口）。
+        assert!(qt.contains("'acceptMode'") && qt.contains("\"<0>\""));
+        // 系统升级加固：原生 DBus 对话框失效时须降级到 Qt 标准对话框。
+        assert!(qt.contains("QFileDialog.getOpenFileNames")
+                && qt.contains("def _fallback_dialog"),
+                "原生对话框失败时须能降级到 Qt 标准对话框");
     }
 
     #[test]
@@ -2174,6 +2245,11 @@ mod tests {
                 "刚拉起过应进入冷却期，避免两个进程抢控制端口");
         assert!(spawn.contains("QT_SPAWNING.store(false, Ordering::Release);"),
                 "无论成败都须释放拉起标志");
+        assert!(spawn.contains("env_remove(\"QT_QPA_PLATFORM_PLUGIN_PATH\")"),
+                "须清除外部注入的插件路径，防止 Qt5 加载 Qt6 插件崩溃");
+        assert!(spawn.contains("env_remove(\"QT_PLUGIN_PATH\")"));
+        assert!(spawn.contains("XDG_SESSION_TYPE"),
+                "Wayland 会话须留下诊断日志");
         let open_start = src.find("pub fn open(").unwrap();
         let open = &src[open_start..];
         assert!(open.contains("0..200"),

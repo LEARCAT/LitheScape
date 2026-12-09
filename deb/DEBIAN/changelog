@@ -1,3 +1,11 @@
+lithescape (0.2.91) unstable; urgency=medium
+
+  * 修复「我的收藏」点 + 导入本地壁纸时弹出的系统文件窗口没有确认/取消按钮：补设 acceptMode(AcceptOpen)，触发 deepin 底部按钮栏渲染。
+  * 收藏库去重：导入本地壁纸改按图片路径（canonicalize 规范化）判重，同一张图重复导入会跳过并提示，不再产生多条重复收藏。
+  * 系统升级加固：启动画廊时清除外部注入的 Qt 插件路径，避免 Qt5 误加载 Qt6 插件导致崩溃；Wayland 会话输出诊断日志。原生文件对话框不可用时自动降级到 Qt 标准对话框，防止系统接口变动导致选图功能失效。
+
+ -- 轻格壁纸 <lithescape@local>  Wed, 09 Dec 2026 09:34:00 +0800
+
 lithescape (0.2.90) unstable; urgency=medium
 
   * 修复功能设置「壁纸图库」不跟随当前壁纸：在「我的收藏」里设为壁纸后，后端同步 prefs.wallpaper_source=favorite，设置页正确显示「我的收藏」，更换方式/频率也随之显示；在「每日壁纸」设图则回写 daily。
