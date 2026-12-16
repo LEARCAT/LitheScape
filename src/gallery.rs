@@ -2114,6 +2114,26 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_geometry_no_time_date_overlap() {
+        let qt = include_str!("gallery_qt.py");
+        // 开机首帧必须在构造期就用磁盘配置 + 真实时间文本算好几何。
+        // 此前只靠 _tick 里 minimal 且 isVisible() 才重算，构造期窗口未 show，
+        // 时间/日期/天气全堆在 (0,0)，天气没拿到时看不到配置刷新就一直重叠。
+        assert!(qt.contains("_boot_cfg = self._read_weather_cfg_file()"),
+                "构造期必须直读磁盘配置，不能等 3 秒兜底");
+        assert!(qt.contains("self.lbl_time.setText(_now.strftime(\"%H:%M\"))"),
+                "首帧必须先填真实时间，不能用 --:-- 占位定宽");
+        assert!(qt.contains("self._sync_alt_panels()\n            self._apply_geometry()"),
+                "首帧必须在填完文本后算一次几何");
+        // 天气晚到会改写 m3_date（变长），未展开时也必须重算几何，
+        // 否则只有日期时定宽的卡片会让日期文字溢出右缘。
+        assert!(qt.contains("geo_key = (self.m3_date.text(), self.lbl_temp.text())"),
+                "天气变化必须能触发几何重算");
+        assert!(qt.contains("geo_key != getattr(self, \"_prev_geo_key\", None)"),
+                "天气文本变化时必须重排，且数据未变时跳过避免无谓 move");
+    }
+
+    #[test]
     fn weather_day_row_columns_have_equal_width() {
         let qt = include_str!("gallery_qt.py");
         // 七日预报：日期列与右侧温度列等宽，日期居中占满该列。

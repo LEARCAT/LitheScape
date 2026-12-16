@@ -1,3 +1,10 @@
+lithescape (0.2.92) unstable; urgency=medium
+
+  * 修复刚开机天气尚未获取时，桌面时间浮层的时间与右侧日期重叠：构造期即直读磁盘配置、填入真实时间/日期文本并算好首帧几何，不再等配置刷新或天气到达。
+  * 修复天气晚到时右侧日期溢出卡片右缘：日期/温度文本变化即重算卡片宽度，数据未变则跳过以免无谓移动窗口。
+
+ -- 轻格壁纸 <lithescape@local>  Wed, 16 Dec 2026 12:55:04 +0800
+
 lithescape (0.2.91) unstable; urgency=medium
 
   * 修复「我的收藏」点 + 导入本地壁纸时弹出的系统文件窗口没有确认/取消按钮：补设 acceptMode(AcceptOpen)，触发 deepin 底部按钮栏渲染。

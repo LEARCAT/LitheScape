@@ -1632,6 +1632,31 @@ class WeatherOverlay(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
+        # 首帧几何必须现在就算好：此前只靠 _tick 里 minimal 且 isVisible() 才重算，
+        # 而构造期窗口还没 show、且尚未读到磁盘配置 → 时间/日期/天气全堆在 (0,0)，
+        # 表现为「刚开机天气没拿到时，时间压到右侧日期上」。天气到达常伴随配置刷新
+        # 顺带修好几何，所以只在天气未获取的窗口期重叠。这里在启动定时器前：
+        #   1) 先直读磁盘配置（唯一真实来源，零网络依赖）灌入 cfg/size_mode/position；
+        #   2) 先填真实时间/日期/农历文本（不能用 --:-- 占位：它比真实时间窄最多 58px，
+        #      按它定宽后真实时间仍会右溢出压到日期）；
+        #   3) 再算一次几何，让首帧四个控件就各就各位。
+        # 之后 _tick 每秒照常刷新；这样即便天气服务一直没起也不会重叠。
+        try:
+            _boot_cfg = self._read_weather_cfg_file()
+            if _boot_cfg:
+                self.cfg = _boot_cfg
+                self.size_mode = _boot_cfg.get("size", self.size_mode)
+                self.position = _boot_cfg.get("position", self.position)
+            _now = datetime.now()
+            self.lbl_time.setText(_now.strftime("%H:%M"))
+            self.lbl_date.setText("%d月%d日 %s" % (
+                _now.month, _now.day, "周" + "一二三四五六日"[_now.weekday()]))
+            _lunar, _ = _lunar_info(_now)
+            self.lbl_lunar.setText("农历" + _lunar if _lunar else "")
+            self._sync_alt_panels()
+            self._apply_geometry()
+        except Exception:
+            _write_exception("_build.first_frame_geometry")
         self._tick()
 
     @staticmethod
@@ -2279,8 +2304,14 @@ class WeatherOverlay(QWidget):
                     lambda: self._open_tencent())
                 self.week_lay.addWidget(row)
                 self._rows.append(row)
-        if self.expanded:
+        # 天气数据到达会改写右侧 m3_date（"日期 · 温度范围"，比只有日期时更宽）。
+        # 此前仅 expanded 才重算几何 → 未展开时天气晚到会一直沿用窄卡片，
+        # 日期文字溢出卡片右缘。只要右侧文本相对上次真的变了就重排；每 10 分钟
+        # 刷新但数据未变时文本相同，跳过以免无谓 move 窗口。
+        geo_key = (self.m3_date.text(), self.lbl_temp.text())
+        if self.expanded or geo_key != getattr(self, "_prev_geo_key", None):
             self._apply_geometry()
+        self._prev_geo_key = geo_key
 
     def _weather_clicked(self):
         """点天气区域的分流：浮光掠影大图保持展开/收起七天不变；
