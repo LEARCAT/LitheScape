@@ -289,6 +289,27 @@ fn spawn_qt_gallery(port: u16) -> bool {
     result
 }
 
+/// 让常驻 Qt 进程（画廊窗口 + 桌面天气卡片，同一个进程）立即退出。
+///
+/// 主程序正常退出必须调用：Qt 是本进程 spawn 的独立子进程，主程序直接 exit
+/// 不会带走它；仅靠 Qt 侧看门狗探不到后端端口后自杀要等 40 秒，用户看到
+/// 「软件退了、桌面卡片还在」。这里主动发 quit，并短暂等端口释放确认生效。
+/// 注意：单实例冲突 / 更新助手等提前 return 路径不能调用，否则会误关
+/// 另一个正在运行实例的卡片。
+pub fn quit_qt_gallery() {
+    if !send_qt_cmd("quit\n") {
+        return;
+    }
+    // Qt 收到 quit 后 QTimer.singleShot(0, app.quit)；等它真正退出并释放
+    // 控制端口，最多 600ms，避免主程序退出太快让新版本误判端口仍被占用。
+    for _ in 0..12 {
+        if !qt_ctrl_alive() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// 向常驻的 PyQt5 画廊发一行控制命令（show\tall / show\tfav / quit）
 fn send_qt_cmd(cmd: &str) -> bool {
     let addr = format!("127.0.0.1:{QT_CTRL_PORT}");
@@ -299,7 +320,6 @@ fn send_qt_cmd(cmd: &str) -> bool {
         Ok(s) => s,
         Err(_) => return false,
     };
-    use std::io::Write;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     stream.write_all(cmd.as_bytes()).is_ok()
 }
@@ -608,6 +628,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "time_font_offset": c.time_font_offset,
             "show_date": c.show_date,
             "show_weather": c.show_weather,
+            "show_alerts": c.show_alerts,
             "style": c.style,
             "styles": c.styles,
         }));
@@ -642,6 +663,9 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         }
         if let Some(v) = query_param(&query, "show_weather") {
             c.show_weather = parse_bool(&v);
+        }
+        if let Some(v) = query_param(&query, "show_alerts") {
+            c.show_alerts = parse_bool(&v);
         }
         if let Some(v) = query_param(&query, "city") {
             c.city = v;
@@ -731,6 +755,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "time_font_offset": c.time_font_offset,
             "show_date": c.show_date,
             "show_weather": c.show_weather,
+            "show_alerts": c.show_alerts,
             "style": c.style,
             "styles": c.styles,
         }));
@@ -893,6 +918,11 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             });
         }
         json_response(stream, serde_json::json!({"ok": true, "enabled": c.enabled}));
+    } else if path == "/version" {
+        // 0.2.99「关于」板块用：版本号单一来源为 Cargo.toml，Qt 脚本不再硬编码。
+        json_response(stream, serde_json::json!({
+            "version": crate::VERSION,
+        }));
     } else if path == "/favicon.ico" || path == "/favicon.png" {
         // 网页标签图标用软件自身图标（内嵌 32x32 PNG，不依赖安装路径）
         const FAVICON: &[u8] =
@@ -1198,11 +1228,7 @@ fn gallery_items_json(shared: &Shared) -> String {
         .collect();
     let mut items = Vec::new();
     for item in previews.iter().rev() {
-        let story = if item.meta.copyrightlink.is_empty() {
-            String::new()
-        } else {
-            item.meta.copyrightlink.clone()
-        };
+        let story = item.meta.copyrightlink.as_str();
         let fav = fav_dates.contains(item.date.as_str());
         items.push(format!(
             "{{\"i\":{},\"t\":{},\"d\":{},\"c\":{},\"s\":{},\"f\":{}}}",
@@ -1210,7 +1236,7 @@ fn gallery_items_json(shared: &Shared) -> String {
             escape_json(&item.title),
             escape_json(&item.date),
             escape_json(&item.meta.copyright),
-            escape_json(&story),
+            escape_json(story),
             if fav { "true" } else { "false" }
         ));
     }
@@ -1231,6 +1257,26 @@ mod tests {
     use crate::config::Config;
     use crate::tray::BusyState;
     use std::sync::Arc;
+
+    #[test]
+    fn app_exit_notifies_qt_to_close_weather_card() {
+        // 「退出软件」/ Ctrl+C / 软件更新三条正常退出路径都必须通知 Qt
+        // 子进程（画廊 + 桌面天气卡片）一起退出；Qt 侧看门狗 40 秒自杀太慢。
+        // 提前返回路径（单实例冲突、助手模式）不得调用，否则误关别的实例。
+        let gal = include_str!("gallery.rs");
+        assert!(gal.contains("pub fn quit_qt_gallery()"), "须有公共退出通知函数");
+        assert!(gal.contains("send_qt_cmd(\"quit\\n\")"), "须向控制端口发 quit");
+        let tray = include_str!("tray.rs");
+        assert!(tray.contains("ID_QUIT => {")
+                    && tray.contains("crate::gallery::quit_qt_gallery();"),
+                "点「退出软件」须先通知 Qt 再 exit");
+        let main = include_str!("main.rs");
+        assert!(main.contains("gallery::quit_qt_gallery();"),
+                "主循环退出（Ctrl+C / 更新）须通知 Qt");
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("parts[0] == \"quit\"") && qt.contains("self.app.quit"),
+                "Qt 收到 quit 须退出事件循环，带走桌面天气卡片");
+    }
 
     fn shared() -> Shared {
         Shared {
@@ -1452,7 +1498,9 @@ mod tests {
             "self.stage.setFixedHeight(197)", "QApplication.activeModalWidget() is not None",
             // 0.2.89：大图 16:9 完整显示——用 KeepAspectRatio 而非 ByExpanding 裁切。
             "scaled = pm.scaled(target_w, target_h,\n                           Qt.KeepAspectRatio, Qt.SmoothTransformation)",
-            "def _scroll_cur_thumb", "壁纸图库已设为%s",
+            "def _scroll_cur_thumb", "壁纸图库已设为%s，壁纸已同步",
+            // 0.2.95：设置页切「壁纸图库」后壁纸跟着变（按目标视图记忆换桌面）。
+            "\"/viewpick\"", "\"/set/%d?quiet=1&view=%s\"", "\"/dailymode/leave-fav\"",
             // 0.2.89：点缩略图设壁纸不再居中跳动；切标签只按整行滚到刚好可见。
             "if first <= row < first + rows_in_view:",
             "target = row if row < first else row - rows_in_view + 1",
@@ -1530,7 +1578,8 @@ mod tests {
 
             "QPushButton(\"每日壁纸\")",
             // 桌面时间天气浮层 + 功能设置页
-            "class WeatherOverlay", "class WeatherIcon", "class WeatherDayRow",
+            "class WeatherOverlay", "class WeatherIcon", "class WeatherHourCell",
+            "class WeatherDayRow",
             "def _lunar_info", "def _wx_kind", "def _toggle_expand",
             "def _open_tencent", "tianqi.qq.com/?province=",
             "class SettingsToggle", "class SettingsSegment", "class CitySetting",
@@ -1544,7 +1593,7 @@ mod tests {
             "max_x = min(win.right()",
             "def _build_settings", "def _render_settings",
             "QPushButton(\"功能设置\")", "self.tab_set", "卡片位置",
-            "bottom-right", "self.stack.insertWidget(0, self.week)",
+            "bottom-right", "self.alert_box",  // 预警常驻区，七天区恒定在其下方
             // 点标签恢复各模式壁纸（0.2.65）
             "def _switch_restore_wallpaper", "/viewpick", "self._suppress_apply",
             "/dailymode/leave-fav", "/dailymode/restore",
@@ -1717,7 +1766,8 @@ mod tests {
         assert!(qt.contains("(cfg.get(\"time_font_offset\") or {}).get(key, 0)"));
         // 字号变大时框高联动，避免切底
         assert!(qt.contains("self._time_offset = offset"));
-        assert!(qt.contains("h = m[1] + top_h + m[3]"));
+        assert!(qt.contains("h = m[1] + top_h + alert_h + m[3]"),
+                "卡片总高须含顶部内容高度（字号联动），并叠加预警常驻区高度");
         // 原生文件对话框必须显式 setAcceptMode(AcceptOpen)，否则 deepin
         // statusbar 的确认/取消按钮栏不会渲染（只弹纯文件管理器窗口）。
         assert!(qt.contains("'acceptMode'") && qt.contains("\"<0>\""));
@@ -1733,26 +1783,33 @@ mod tests {
         let cfg = include_str!("config.rs");
         assert!(cfg.contains("pub show_date: bool"));
         assert!(cfg.contains("pub show_weather: bool"));
+        assert!(cfg.contains("pub show_alerts: bool"));
         assert!(cfg.contains("show_date: true"));
         assert!(cfg.contains("show_weather: true"));
+        assert!(cfg.contains("show_alerts: true"));
         let route = include_str!("gallery.rs");
         assert!(route.contains("query_param(&query, \"show_date\")"));
         assert!(route.contains("query_param(&query, \"show_weather\")"));
+        assert!(route.contains("query_param(&query, \"show_alerts\")"));
         assert!(route.contains("\"show_date\": c.show_date"));
         assert!(route.contains("\"show_weather\": c.show_weather"));
+        assert!(route.contains("\"show_alerts\": c.show_alerts"));
         let qt = include_str!("gallery_qt.py");
-        assert!(qt.contains("\"显示日期\""));
-        assert!(qt.contains("\"显示天气\""));
+        assert!(qt.contains("\"隐藏日期\""));
+        assert!(qt.contains("\"隐藏天气\""));
+        assert!(qt.contains("\"预警信息\""));
         assert!(qt.contains("_on_show_date_toggle"));
         assert!(qt.contains("_on_show_weather_toggle"));
+        assert!(qt.contains("_on_show_alerts_toggle"));
         assert!(qt.contains("_sync_weather_settings_visibility"));
         assert!(qt.contains("def _apply_visibility(self):"));
         assert!(qt.contains("self.right.setVisible(show_weather)"));
         assert!(qt.contains("top_h = max(left_h, weather_h) if show_weather else left_h"));
         // 开关必须直接作用于浮层，不能只等后端回发 weathercfg 命令。
-        assert!(qt.contains("def apply_content_flags(self, show_date=None, show_weather=None):"));
-        assert!(qt.contains("self.weather.apply_content_flags(show_date=on)"));
-        assert!(qt.contains("self.weather.apply_content_flags(show_weather=on)"));
+        assert!(qt.contains("def apply_content_flags(self, show_date=None, show_weather=None, show_alerts=None):"));
+        assert!(qt.contains("self.weather.apply_content_flags(show_date=show)"));
+        assert!(qt.contains("self.weather.apply_content_flags(show_weather=show)"));
+        assert!(qt.contains("self.weather.apply_content_flags(show_alerts=on)"));
     }
 
     #[test]
@@ -1771,6 +1828,11 @@ mod tests {
         assert!(!cfg.contains("(\"temp\","));
         assert!(cfg.contains("pub fn snapshot_style(&self)"));
         assert!(cfg.contains("pub fn apply_style(&mut self, key: &str)"));
+        // 卡片样式、大小、位置是三个独立设置：切风格不得联动改 size / position。
+        assert!(!cfg.contains("self.size = s.size"),
+                "切换卡片风格不得联动修改卡片大小（两个独立设置）");
+        assert!(!cfg.contains("self.position = s.position"),
+                "切换卡片风格不得联动修改卡片位置（位置也是独立设置）");
         // 路由：GET 返回 style/styles，SET 支持切换并同步快照。
         let route = include_str!("gallery.rs");
         assert!(route.contains("query_param(&query, \"style\")"));
@@ -1791,6 +1853,13 @@ mod tests {
         assert!(qt.contains("def _on_style_change(self, val):"));
         assert!(qt.contains("def _stage_style(self, met):"));
         assert!(qt.contains("http_json(\"/weathercfg/set?style=\" + val)"));
+        // 切风格/托盘唤起后延长失焦宽限，防止面板被秒关（用户反馈要多点托盘才行）。
+        assert!(qt.contains("def _defer_focus_hide(self, seconds):"),
+                "须有失焦隐藏宽限函数，防止切风格/托盘唤起后面板被秒关");
+        assert!(qt.contains("self._defer_focus_hide(1.5)"),
+                "切卡片风格后须延长失焦宽限，保住设置面板可见");
+        assert!(qt.matches("self._defer_focus_hide(0.9)").count() >= 2,
+                "托盘 show/toggle 打开面板都须延长失焦宽限");
         // 按示意图排版：极致简约竖线分隔横排，无底色。
         assert!(!qt.contains("self.temp_panel"));
         assert!(qt.contains("self.min_panel"));
@@ -1821,19 +1890,21 @@ mod tests {
     #[test]
     fn minimal_style_time_font_controls_are_supported() {
         let qt = include_str!("gallery_qt.py");
-        assert!(qt.contains("def _alt_time_font(self, label, px, scale=100, offset=0):"),
-                "极致简约时间字体必须接受字号倍率与位置偏移");
-        assert!(qt.contains("time_px = self._alt_time_font(self.m3_time, base_time_px, scale, offset)"),
-                "极致简约几何必须把倍率/偏移应用到时间");
-        assert!(qt.contains("self.m3_time.setGeometry(0, offset + ink_y, tw, th)"),
+        assert!(qt.contains("def _alt_time_font(self, label, px, scale=100):"),
+                "极致简约时间字体必须接受字号倍率（offset 是死参数，已移除）");
+        assert!(qt.contains("time_px = self._alt_time_font(self.m3_time, base_time_px, scale)") &&
+                qt.contains("self._time_offset = offset"),
+                "极致简约几何必须应用倍率，位置偏移单独保存供绝对定位使用");
+        assert!(qt.contains("self.m3_time.setGeometry(0, ink_y + offset, tw, th)"),
                 "位置偏移必须用绝对定位平移时间，不能用 padding 撑大布局");
-        assert!(qt.contains("ink_y = int(round(-getattr(self, \"_m3_ink_bias\", 0.0)))"),
-                "绝对定位必须叠加字体墨迹中心补偿，个别字体默认位置才不会偏高/偏低");
+        assert!(qt.contains("holder_y = self.m3_time_holder.mapTo(self.min_panel, QPoint(0, 0)).y()") &&
+                qt.contains("ink_in_label = th / 2.0 + getattr(self, \"_m3_ink_bias\", 0.0)"),
+                "时间墨迹中心须对齐 panel 中心（子控件大于单元格时 Qt 会把 holder 钳到顶），并叠加字体墨迹补偿与用户位置偏移");
         assert!(qt.contains("def time_ink_bias(font):") &&
                 qt.contains("self._m3_ink_bias = time_ink_bias(self.m3_time.font())"),
                 "墨迹补偿必须走公共函数，新增字体注册到 TIME_FONTS 即自动适用");
-        assert!(qt.contains("self.m3_time.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)"),
-                "时间必须左对齐，短文本才不会居中贴到竖线");
+        assert!(qt.contains("self.m3_time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)"),
+                "极致简约时间必须右对齐贴 holder 右端，末位到竖线才是 0.2.92 原间距，左对齐会把宽 holder 多出的空白堆在时间和竖线之间");
         assert!(!qt.contains("font_supported = style != \"minimal\""),
                 "极致简约不能再隐藏字体三项设置");
         assert!(qt.contains("MINI_SMALL_SCALE = 230.0 / 320.0"),
@@ -1864,16 +1935,17 @@ mod tests {
                 "浮光掠影仍保留按字体微调字间距的逻辑");
         assert!(qt.contains("font.setLetterSpacing(QFont.AbsoluteSpacing, tighten)"),
                 "浮光掠影字距收紧必须温和且与字体字宽挂钩");
-        // 浮光掠影：holder 按 88:88 定宽，label 自身用最宽数字防裁。
-        assert!(qt.contains("QFontMetricsF(self.lbl_time.font()).width(\"88:88\")"),
-                "浮光掠影 holder 必须以 88:88 为标准宽度");
+        // 浮光掠影：holder 以 88:88 为基准，同时取最宽数字与当前文本 +4px 防裁。
+        assert!(qt.contains("fm_tw.width(\"88:88\")") &&
+                qt.contains("fm_tw.width(self.lbl_time.text()) + 4"),
+                "浮光掠影 holder 必须以 88:88 为基准，并按当前文本留余量防 0 分被裁");
         assert!(qt.contains("def _widest_time_width(font):"),
                 "必须保留最宽数字测量，用于浮光掠影 label 的防裁兜底");
         assert!(qt.contains("need_w = self.time_holder.width() + self.right.sizeHint().width() + m[0] + m[2]"),
                 "浮光掠影极端字号必须自动加宽卡片，避免天气列被挤");
         // 极致简约：按当前文本宽度动态布局，竖线/天气靠右固定，时间向左扩展。
-        assert!(qt.contains("QFontMetricsF(self.m3_time.font()).width(self.m3_time.text())"),
-                "极致简约时间占位必须按当前文本宽度，字符变宽时向左扩展");
+        assert!(qt.contains("fm_t.width(self.m3_time.text()) + 6"),
+                "极致简约时间占位必须按当前文本宽度并留余量，字符变宽时向左扩展");
         assert!(qt.contains("need_w = tw + gap * 2 + 1 + right_w + m[0] + m[2]"),
                 "极致简约卡片宽度必须动态，右侧竖线/天气固定");
         assert!(qt.contains("base_w = int(math.ceil(need_w))"),
@@ -1894,6 +1966,13 @@ mod tests {
                 "极致简约天气侧不能因开关被隐藏");
         assert!(qt.contains("base_top_h = px(116)"),
                 "极致简约不能再按 show_weather=false 收紧高度");
+        // 0.2.93：panel 高度按「天气块高度/墨迹高度」取大收紧，不再被字体行框
+        // 撑开——否则天气块居中后底部空 25px，日期无法紧贴预警胶囊。
+        assert!(qt.contains("weather_h = int(math.ceil(self.m3_right.sizeHint().height()))") &&
+                qt.contains("top_h = max(weather_h + px(8), ink_min, px(84))"),
+                "极致简约 panel 须按天气块/墨迹高度收紧，兼顾居中与日期贴胶囊");
+        assert!(qt.contains("th = max(1, max(time_px + px(16), line_h))"),
+                "时间 holder 须保持完整字体行框，收紧 panel 不得裁字");
         assert!(qt.contains("if style == \"minimal\":") &&
                 qt.contains("self.set_show_date.setVisible(False)") &&
                 qt.contains("self.set_show_weather.setVisible(False)"),
@@ -1905,18 +1984,180 @@ mod tests {
         let qt = include_str!("gallery_qt.py");
         assert!(qt.contains("def _weather_clicked(self):"),
                 "天气点击必须走统一分流入口");
-        assert!(qt.contains("if self._style_key() == \"classic\" and self.size_mode == \"big\":"),
-                "只有浮光掠影大图保持点击天气展开七天");
+        assert!(qt.contains("if self.size_mode == \"big\":\n            self._toggle_expand()"),
+                "大卡（两种风格）点天气统一 toggle 七天预报");
         assert!(qt.contains("self._toggle_expand()"),
-                "浮光掠影大图原有展开行为必须保留");
+                "大卡点天气展开/收起七天的行为必须保留");
         assert!(qt.contains("self._open_tencent()"),
-                "其余情况点击天气应打开腾讯天气");
+                "小卡点击天气应打开腾讯天气");
         assert!(qt.matches("w.mouseReleaseEvent = lambda e: self._weather_clicked()").count() >= 2,
                 "经典天气列与极致简约天气侧都必须绑定新分流入口");
         assert!(qt.contains("self.m3_icon, self.m3_temp, self.m3_date, self.m3_right"),
-                "极致简约天气侧（图标/温度/日期范围）必须可点击跳腾讯天气");
+                "极致简约天气侧（图标/温度/日期范围）必须可点击（大卡 toggle 七天）");
         assert!(qt.contains("for w in (self.icon_cell, self.lbl_temp, self.lbl_range):"),
                 "浮光掠影天气列仍保留原有点击区域");
+        // 0.2.93 用户定稿：取消「点浮层外自动收起七天」，只由再点天气关闭。
+        assert!(!qt.contains("self._collapse_timer"),
+                "不得再保留 X11 点外部自动收起相关代码");
+        assert!(!qt.contains("def _poll_outside_click"),
+                "点外部收起轮询须删除");
+    }
+
+    #[test]
+    fn v096_followups_wired() {
+        let qt = include_str!("gallery_qt.py");
+        // 时段行按 style 重建：极致简约大卡三段、浮光掠影两段。
+        assert!(qt.contains("\"style\": self._style_key()"),
+                "row_key 须含 style，切风格才重建时段行（极致简约大卡补回午）");
+        // 各列按内容宽度，不再固定 64px（窄卡最右温度列不再被裁）。
+        assert!(qt.contains("0.2.96「根据内容控制间距」") &&
+                !qt.contains("temp.setFixedWidth(64)"),
+                "日期/时段/温度列须按内容宽，避免窄卡最右温度列被裁");
+        // 时间 label 高度按完整行框，避免大字号被裁。
+        assert!(qt.contains("label_h = max(time_h, int(math.ceil(fm_tw.height())))") &&
+                qt.contains("int(round(off + ink_y - pad)),"),
+                "时间 label 高度须按字体完整行框并抵消多出高度，数字才不被裁");
+        // 浮光掠影胶囊下移。
+        assert!(qt.contains("self.ALERT_GAP + 4"),
+                "浮光掠影预警上边距须 +4 让胶囊下移");
+    }
+
+    #[test]
+    fn v097_followups_wired() {
+        let qt = include_str!("gallery_qt.py");
+        // 七日行字号统一：日期/时段/高低温共用一个函数，大小卡同比缩放。
+        assert!(qt.contains("def wx_row_font_px(small=False):") &&
+                qt.contains("WeatherOverlay._white(w, font_px)"),
+                "七日行各列必须共用 wx_row_font_px 统一字号");
+        assert!(qt.contains("WeatherHourCell(h[0], h[1], h[2], small=small)"),
+                "时段格须按大/小卡缩放字号，不再写死 11px");
+        // 0 分裁切：时间占位按当前文本 + 安全余量定宽。
+        assert!(qt.contains("fm_tw.width(self.lbl_time.text()) + 4") &&
+                qt.contains("fm_t.width(self.m3_time.text()) + 6"),
+                "两种风格都须按当前文本留安全余量，避免 10:00 末位被裁");
+        // 点击预警胶囊跳详情页面（0.2.98 起为国家应急广播城市预警搜索）。
+        assert!(qt.contains("head.mouseReleaseEvent = lambda e, al=a: self._open_alert_detail(al)") &&
+                qt.contains("def _open_alert_detail(self, alert=None):") &&
+                qt.contains("www.cneb.gov.cn/tyl/search/?keyword="),
+                "预警胶囊须可点击跳国家应急广播当前城市预警搜索页");
+        // 胶囊按级别变色（红/橙/黄/蓝）逻辑保留。
+        assert!(qt.contains("def _alert_color(level_code, level_name):") &&
+                qt.contains("if c == \"00\"") && qt.contains("if c == \"01\"") &&
+                qt.contains("if c == \"03\""),
+                "预警胶囊颜色须继续按级别码自动变色");
+        // 预警信息开关：默认开、反相隐藏日期/天气、关掉预警收起胶囊。
+        assert!(qt.contains("self.set_show_alerts = SettingsToggle(") &&
+                qt.contains("not wx.get(\"show_date\", True)") &&
+                qt.contains("not wx.get(\"show_weather\", True)") &&
+                qt.contains("show = not on"),
+                "隐藏日期/隐藏天气须反相，预警信息默认开且独立生效");
+        assert!(qt.contains("self.alert_box.setVisible(show_alerts and bool(getattr(self, \"_alerts\", None)))"),
+                "预警开关关闭后胶囊与正文必须一起收起");
+        // 重建行时先 hide 再 deleteLater，避免销毁前旧行与新行叠绘。
+        assert!(qt.contains("w.hide()\n                self.alert_box.layout().removeWidget(w)"),
+                "预警行重建必须先隐藏旧行，否则会与新行叠在一起看似文字重叠");
+    }
+
+    #[test]
+    fn v098_followups_wired() {
+        let qt = include_str!("gallery_qt.py");
+        // 设置行同款图标：新增 set_alerts.png 并绑定到预警信息行。
+        assert!(qt.contains("(self.set_show_alerts, \"set_alerts\")") &&
+                std::path::Path::new("src/icons/set_alerts.png").exists(),
+                "预警信息设置行须绑定 Lucide 同款线性图标并随包安装");
+        // 同类型左对齐：时段格、日期列、高低温列都左对齐。
+        assert!(qt.contains("slot.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)") &&
+                qt.contains("temp_lab.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)") &&
+                qt.contains("lay.setAlignment(Qt.AlignLeft)"),
+                "时段格内容须左对齐，同列墨迹左边缘才一致");
+        assert!(qt.contains("dt.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)") &&
+                qt.contains("temp.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)"),
+                "日期与高低温列须左对齐，不能居中或右对齐");
+        assert!(qt.contains("dt_w = max(r.dt_label.sizeHint().width()") &&
+                qt.contains("temp_w = max(r.temp_label.sizeHint().width()") &&
+                qt.contains("r.right_widget.setFixedWidth(right_w)") &&
+                qt.contains("cell.setFixedWidth(slot_ws[idx])"),
+                "同类列（含时段格）须按全周最大宽度钉宽，保证各行左边缘一致");
+        // 预警跳转：国家应急广播城市预警搜索页，无城市退到预警栏目。
+        assert!(qt.contains("https://www.cneb.gov.cn/tyl/search/?keyword=") &&
+                qt.contains("quote(city, safe=\"\")") &&
+                qt.contains("https://www.cneb.gov.cn/yjxx/"),
+                "预警胶囊须按城市跳国家应急广播搜索页，无城市时退到栏目页");
+    }
+
+    #[test]
+    fn v099_about_and_theme_colors_wired() {
+        let qt = include_str!("gallery_qt.py");
+        let route = include_str!("gallery.rs");
+        // 主题颜色对齐 LitheTouch：LitheZones 11 色 + 墨黑，共 12 色。
+        for key in ["blue", "green", "purple", "orange", "red", "cyan",
+                    "indigo", "pine", "rose", "amber", "slate", "inkblack"] {
+            assert!(qt.contains(&format!("(\"{}\",", key)),
+                    "主题颜色列表缺少 {}", key);
+        }
+        assert!(qt.contains("(\"inkblack\", \"墨黑\", \"#2F353C\", \"#1E2228\")"),
+                "墨黑色值须与 LitheTouch 一致（#2F353C）");
+        assert!(qt.contains("THEME_COLOR_ALIAS = {\"teal\": \"green\", \"violet\": \"purple\"}"),
+                "旧配置 teal/violet 须映射到青绿/紫罗兰，避免老用户主题色被重置");
+        assert!(qt.contains("palette = dict(THEME_COLOR_PALETTE)") &&
+                qt.contains("color = THEME_COLOR_ALIAS.get(color, color)"),
+                "主题色应用须走统一色板并先归一化旧键");
+        assert!(qt.contains("theme_opts = [(\"system\", \"自动\")] + [") &&
+                qt.contains("(k, n) for k, n, _a, _b in THEME_COLORS"),
+                "主题颜色下拉须以自动打头并列出 12 色");
+        // 关于板块：版本从 Cargo.toml 读取，链接可点击，内容齐全。
+        assert!(route.contains("path == \"/version\"") &&
+                route.contains("crate::VERSION"),
+                "后端须提供 /version 接口，版本号单一来源为 Cargo.toml");
+        assert!(qt.contains("(http_json(\"/version\") or {}).get(\"version\", APP_VERSION)"),
+                "关于板块须从 /version 读取版本，失败时兜底常量");
+        assert!(qt.contains("class SettingsAbout(QWidget):") &&
+                qt.contains("(\"关于\", [") &&
+                qt.contains("(self.set_about, \"\")"),
+                "功能设置须新增「关于」板块");
+        for text in ["轻格壁纸 LitheScape", "版权 © 2026 LitheSoft", "作者：LEARCAT",
+                     "https://lithesoft.funirst.com", "https://gitee.com/learcat/lithescape",
+                     "https://github.com/learcat/lithescape", "GPL-3.0-or-later",
+                     "本程序基于 Rust、Qt 开发。", "开源免费，欢迎自由使用、学习与分发。",
+                     "本软件不提供任何担保，使用风险由使用者自行承担。"] {
+            assert!(qt.contains(text), "关于板块缺少内容：{}", text);
+        }
+        assert!(qt.contains("self.lab_body.linkActivated.connect(self._on_link)") &&
+                qt.contains("QDesktopServices.openUrl(QUrl(url))"),
+                "关于板块的主页/仓库链接须可点击（走回调，不重复开浏览器）");
+        // 链接样式必须内联：QSS 的 QLabel a 对富文本无效，会退回默认蓝+下划线。
+        assert!(qt.contains("def _body_html(self, accent):") &&
+                qt.contains("style=\\\"color:%s; text-decoration:none;\\\"") &&
+                qt.contains("self.lab_body.setText(self._body_html(c[\"accent\"]))"),
+                "关于板块链接须内联主题强调色且无下划线，切主题色时同步更新");
+        assert!(!qt.contains("QLabel a { color:"),
+                "不能再用 QSS 的 QLabel a 选择器设置链接色（富文本下无效）");
+        // 版本号常量与 Cargo.toml 一致，避免升版本漏改兜底值。
+        let cargo = include_str!("../Cargo.toml");
+        let ver = env!("CARGO_PKG_VERSION");
+        assert!(cargo.contains(&format!("version = \"{}\"", ver)));
+        assert!(qt.contains(&format!("APP_VERSION = \"{}\"", ver)),
+                "APP_VERSION 兜底须与 Cargo.toml 版本一致");
+        // 底部导航：图标与文字颜色必须一起跟随主题色。启动时 apply_theme 连跑
+        // 两次，窗口级 #tab:checked 的 color 会停在第一次（默认蓝），必须在
+        // _sync_tab_icons 里把三态文字色钉到每个 tab 上，与图标同刷。
+        assert!(qt.contains("tab_ss = (") &&
+                qt.contains("\"QPushButton#tab:checked { color:%s; font-weight:500; }\"") &&
+                qt.contains("tab.setStyleSheet(tab_ss)"),
+                "底部导航文字色须在 _sync_tab_icons 里随主题色一并刷新，否则启动后图标是主题色、文字仍是默认蓝");
+        // 预警胶囊/正文对齐上方时间墨迹左缘（两种卡片风格都生效）。
+        assert!(qt.contains("def _time_left_bearing(label)") &&
+                qt.contains("fm.boundingRect(label.text()).x()") &&
+                qt.contains("label.alignment(), label.text())") &&
+                qt.contains("left = max(0, int(label_x) + self._time_left_bearing(label))"),
+                "预警左缩进须同时按 label 对齐方式与字体 bearing 计算：极致简约时间右对齐时不能偏左");
+        assert!(qt.contains("self._align_alert_to_time(self.m3_time, 0)") &&
+                qt.contains("self._align_alert_to_time(self.lbl_time, alert_tx)"),
+                "极致简约与浮光掠影都必须把预警胶囊/正文对齐时间墨迹左缘");
+        assert!(qt.contains("def _alert_time_indent_target(self)") &&
+                qt.contains("self._alert_time_bearing = left") &&
+                qt.contains("self._alert_time_indent_target() != getattr("),
+                "时间首位 bearing 随小时变化时须重排预警，避免整点后错位");
     }
 
     #[test]
@@ -1926,8 +2167,9 @@ mod tests {
                 "经典风格时间必须放在占位 widget 里，避免撑大布局");
         assert!(qt.contains("self.lbl_time.setParent(self.left)"),
                 "经典时间 label 必须绝对定位，不参与布局");
-        assert!(qt.contains("self.lbl_time.setGeometry(tx, off + ink_y, self.lbl_time.width(), time_h)"),
-                "时间偏移须叠加墨迹中心补偿，天气隐藏时 tx 让时间贴右列保持右边距");
+        assert!(qt.contains("int(round(off + ink_y - pad)),") &&
+                qt.contains("self.lbl_time.width(), label_h)"),
+                "时间偏移须叠加墨迹中心补偿且 label 高度按字体完整行框，天气隐藏时 tx 让时间贴右列保持右边距");
         assert!(qt.contains("tx = 0 if show_weather else max(0, self.left.width() - self.lbl_time.width())"),
                 "关闭天气后时间必须贴左列右缘，否则不同字体屏幕右边距会乱跳");
         assert!(qt.contains("time_h 是日期/农历/天气列的布局基准"),
@@ -1938,8 +2180,29 @@ mod tests {
                 "时间框高度不能再计入偏移，否则日期/天气整列会被推走");
         assert!(qt.contains("self.m3_time.setParent(self.m3_time_holder)"),
                 "极致简约时间也必须绝对定位");
-        assert!(qt.contains("self.m3_time.setGeometry(0, offset + ink_y, tw, th)"),
-                "极致简约时间偏移必须相对 holder 定位，并叠加墨迹中心补偿");
+        assert!(qt.contains("self.m3_time.setGeometry(0, ink_y + offset, tw, th)"),
+                "极致简约时间偏移必须相对 panel 中心定位，并叠加墨迹中心补偿");
+    }
+
+    #[test]
+    fn v095_followups_wired() {
+        let qt = include_str!("gallery_qt.py");
+        // 跟随系统 → 自动（主题颜色/界面模式两处）。
+        assert!(qt.contains("(\"system\", \"自动\")"),
+                "主题颜色/界面模式的「跟随系统」须改名为「自动」");
+        assert!(qt.contains("浅色 / 深色 / 自动"));
+        // 图库切换后壁纸跟着变。
+        assert!(qt.contains("\"/viewpick\"") &&
+                qt.contains("\"/set/%d?quiet=1&view=%s\""),
+                "切换壁纸图库后须按目标视图记忆换桌面壁纸");
+        // 极简/浮光掠影预警区上间距一致（极简收 4px 抵消行框留白）。
+        assert!(qt.contains("max(0, self.ALERT_GAP - 4)") &&
+                qt.contains("self.alert_box.layout().setContentsMargins(0, self.ALERT_GAP + 4, 0, 0)"),
+                "极简上边距收 4px 抵消行框留白；浮光掠影 +4 让胶囊下移、两处呼吸均衡");
+        // 时段列横向均匀铺开（两端 stretch + 每格 stretch）。
+        assert!(qt.contains("lay.addStretch(1)") &&
+                qt.contains("lay.addWidget(cell, 1)"),
+                "固定时段须横向均匀填充满中列空白");
     }
 
     #[test]
@@ -1949,10 +2212,25 @@ mod tests {
                 "时间字体下拉必须支持滚轮");
         assert!(qt.contains("wheel=True, wheel_step=-1"),
                 "上下位置下拉必须支持滚轮，且上滚对应上移");
-        assert!(qt.contains("\"时间字号\", \"当前字体的数字大小\", scale_opts, cur_scale, c, wheel=True"));
+        assert!(qt.contains("\"时间字号\", \"当前字体的数字大小\", scale_opts, cur_scale, c,\n            wheel=True, wheel_step=-1"),
+                "时间字号须支持滚轮，且方向与字体/位置一致：上滚选上一项");
         assert!(qt.contains("def wheelEvent(self, e):"));
-        assert!(qt.contains("if cb is not None and _is_descendant(self, obj):"),
-                "弹层内滚轮必须转给宿主下拉，不能滚动菜单");
+        assert!(qt.contains("if _is_popup_self(self, obj):"),
+                "弹层内滚轮须转给宿主下拉，不能滚动菜单");
+        assert!(qt.contains("self.inner.setCurrentRow(idx)") &&
+                qt.contains("self.inner.scrollToItem(self.inner.item(idx))"),
+                "弹层内滚轮切换选项后必须同步高亮行并滚动到可见，否则看着像滚轮没用");
+        // 0.2.94：不只时间三个下拉，设置页所有自绘下拉弹层内都要能滚轮选择。
+        assert!(qt.contains("self.wheel_select = None") &&
+                qt.contains("picker = getattr(self, \"wheel_select\", None)"),
+                "弹层须支持通用滚轮选择回调，覆盖风格/位置/大小/主题等下拉");
+        assert!(qt.contains("def wheel_pick(self, delta):") &&
+                qt.contains("self.inner.itemClicked.emit(item)") &&
+                qt.contains("self._wheeling = True"),
+                "通用滚轮选择须切换高亮并走与鼠标点选一致的确认回调，同时保持弹层展开以便连续滚动");
+        // 0.2.93：面板未展开下拉时，停在设置行上滚轮不得误改值。
+        assert!(qt.contains("设置行上滚轮一律不改选项，交回父级滚动区"),
+                "combo 显示框上的滚轮必须忽略，避免面板滚动时误改字体/字号");
         // isAncestorOf 只接受 QWidget；QWindow 需安全过滤，否则异常打断事件处理。
         assert!(qt.contains("def _is_descendant(parent, obj):"));
     }
@@ -2031,7 +2309,8 @@ mod tests {
         assert!(qt.contains("cb = getattr(owner, \"on_wheel\", None)"),
                 "弹层里的滚轮也要调字号而不是滚菜单");
         assert!(qt.contains("step = self._wheel_step if delta > 0 else -self._wheel_step"));
-        assert!(qt.contains("cur_scale, c, wheel=True"));
+        assert!(qt.contains("cur_scale, c,\n            wheel=True, wheel_step=-1"),
+                "字号滚轮方向须与其它下拉一致（上滚选上一项）");
         // 位置文案：上为正、下为负。
         assert!(qt.contains("(\"+%d\" % -v) if v < 0 else (\"-%d\" % v) if v > 0 else \"适中\""));
         assert!(qt.contains("(\"+%d\" % -int(val) if int(val) < 0 else \"-%d\" % int(val))"));
@@ -2134,12 +2413,134 @@ mod tests {
     }
 
     #[test]
+    fn weather_alert_always_visible_wired() {
+        // 气象灾害预警（0.2.93 定稿）：后端 alerts → 前端常驻预警区
+        // （大卡/小卡都显示、类型·级别徽标 + 正文自动换行）→ 卡片按实际高度
+        // 撑开，预警直接显示在天气行下方，不再依赖点击展开。任一环缺失算回归。
+        let wx = include_str!("weather.rs");
+        assert!(wx.contains("pub alerts: Vec<WeatherAlert>"),
+                "WeatherSnapshot 须把预警传给前端");
+        assert!(wx.contains("weather_type=observe%7Cforecast_1h%7Cforecast_24h%7Calarm"),
+                "腾讯请求须带 alarm 与逐小时预报");
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("self._alerts = [a for a in (self.snap.get(\"alerts\")"),
+                "前端须从快照读预警");
+        assert!(qt.contains("def _alert_color(level_code, level_name)"),
+                "须按预警级别着色");
+        assert!(qt.contains("self.alert_box = QWidget()"),
+                "须有常驻预警区容器");
+        assert!(qt.contains("self.stack.addWidget(self.alert_box)"),
+                "预警区须在 stack 中稳定入栈，位于七天区之上");
+        assert!(qt.contains("def _rebuild_alert_rows(self)"),
+                "须有预警内容重建函数");
+        assert!(qt.contains("small = self.size_mode == \"small\""),
+                "预警区须按大/小卡分别设字号");
+        assert!(qt.contains("detail.setWordWrap(True)"),
+                "预警正文须自动换行，保证信息完整显示");
+        assert!(qt.contains("class AlertPill(QLabel)"),
+                "预警徽标须为自绘胶囊（QSS 实底在 deepin X11 会溢出盖住正文）");
+        assert!(qt.contains("\"%s%s预警\" % (typ, level)"),
+                "胶囊文案须为「寒冷黄色预警」不带下拉箭头（箭头没用，用户要求去掉）");
+        assert!(!qt.contains("预警 ⌄"),
+                "预警胶囊不得再带下拉箭头（详情已常驻显示，箭头误导）");
+        assert!(qt.contains("p.setPen(Qt.NoPen)"),
+                "胶囊不得有黑边（用户反馈深灰描边显脏）");
+        assert!(qt.contains("f.setWeight(_qt_weight(400))"),
+                "胶囊文字不加粗，普通字重更清晰");
+        // 卡片宽度不被预警撑开：宽度钉定统一在 _alert_box_height(content_w) 内完成，
+        // 两套几何各自把内容宽度传进去；内部按该宽度重算正文换行后再取高度。
+        assert!(qt.contains("def _alert_box_height(self, content_w=None)"),
+                "预警高度函数须接收内容宽度实参");
+        assert!(qt.contains("self.alert_box.setFixedWidth(max(1, int(content_w)))"),
+                "预警区宽度须钉到传入的卡片内容宽度（不得撑宽卡片）");
+        assert!(qt.matches("self._alert_box_height(max(1, ").count() >= 2,
+                "两套几何都须按卡片内容宽度调用预警高度计算");
+        assert!(!qt.contains("alert_w = self.alert_box.sizeHint().width()"),
+                "预警不得按自然宽度撑开卡片（样式与大小是独立设置）");
+        assert!(qt.contains("alert_box_lay.setContentsMargins(0, self.ALERT_GAP, 0, 0)"),
+                "预警区上间距须与胶囊→正文间距共用 ALERT_GAP 常量（两处一致更和谐）");
+        assert!(qt.contains("ALERT_GAP = 6"),
+                "预警区间距常量须存在（日期行→胶囊、胶囊→正文统一）");
+        assert!(qt.contains("box.setSpacing(self.ALERT_GAP)"),
+                "胶囊→正文间距须用同一个 ALERT_GAP 常量，不得写死其它值");
+        assert!(qt.contains("box.setContentsMargins(0, 0, 0, self.ALERT_GAP)"),
+                "正文下方留白须与 ALERT_GAP 一致");
+        assert!(qt.contains("mp.addWidget(self.m3_right, 0, Qt.AlignVCenter)"),
+                "minimal 右列须垂直居中，与左侧时间以中间竖线为参照对齐（用户实测贴底没对齐）");
+        // 切换位置后正文被裁：预警行重建后无条件重排，防止新行未钉高。
+        assert!(qt.contains("if getattr(self, \"_alerts\", None):\n            self._apply_geometry()"),
+                "预警行重建后须重排几何，否则切位置/风格时新行未钉高、正文末行被裁");
+        // 浮光掠影小卡整体等比缩（MINI_SMALL_SCALE），字号比例失衡修复。
+        assert!(qt.contains("base_ref = max(16, int(round(86 * k)))"),
+                "浮光掠影小卡时间须按卡片比例等比缩（原写死 48 过度缩小）");
+        assert!(qt.contains("date_h = fpx(22)"),
+                "浮光掠影小卡行高须随卡片比例等比缩");
+        assert!(qt.contains("ink_y += fpx(8)"),
+                "浮光掠影时间须整体下移（用户实测偏高），只动 label 的 y");
+        assert!(qt.contains("WeatherOverlay._white(detail, 11 if small else 13)"),
+                "预警正文须白色 + 柔光描边，不再用级别色（黄色）");
+        assert!(!qt.contains("bg if bg not in (\"#FFFFFF\",)"),
+                "预警正文不得再按级别色着色");
+        assert!(qt.contains("QFontMetrics(itw.font())"),
+                "须按当前内容宽度用 QFontMetrics 求真实换行高度，避免正文堆叠/裁切");
+        // 0.2.94：切风格后预警不显示，根因是 alert_box 被 setFixedHeight 后
+        // QWidget.sizeHint() 永远返回旧固定高度（minimal 下只剩 6px 上边距）。
+        assert!(qt.contains("row_w.layout().sizeHint().height()"),
+                "预警高度必须逐行取行布局 sizeHint，不能取被父高度压缩的 QWidget/外层布局高度");
+        assert!(qt.contains("basic_keys = (\"enabled\", \"size\", \"position\", \"style\", \"city\", \"lat\", \"lon\")"),
+                "切风格必须走完整重载，否则预警区沿用旧可见性/固定高度");
+        assert!(qt.contains("self._apply_visibility()\n        if self._style_key() == \"minimal\""),
+                "两套风格都要先刷新预警区可见性，minimal 分支不能再漏掉");
+        assert!(qt.matches("self.alert_box.setFixedHeight(alert_h)").count() >= 2,
+                "两套几何都须钉住预警区高度，防止 QVBoxLayout 顶到日期行");
+        assert!(qt.contains("h = m[1] + top_h + alert_h + m[3]"),
+                "两套几何都须把预警常驻高度计入卡片总高");
+        assert!(qt.contains("alert_key != getattr(self, \"_prev_alert_key\", None)"),
+                "预警出现/消失须触发重排");
+        assert!(qt.contains("self._rebuild_alert_rows()"),
+                "天气刷新须重建预警常驻区");
+        // 旧形态必须彻底消失，防止回退到「大卡一行徽标 + 小卡圆点 + 点击展开」。
+        assert!(!qt.contains("class WeatherAlertDot"),
+                "小卡圆点角标已废弃，不应残留");
+        assert!(!qt.contains("alert_badge"),
+                "浮动徽标已废弃，预警改常驻区");
+        assert!(!qt.contains("_position_alert"),
+                "绝对定位角标/徽标函数已废弃");
+    }
+
+    #[test]
     fn weather_day_row_columns_have_equal_width() {
         let qt = include_str!("gallery_qt.py");
-        // 七日预报：日期列与右侧温度列等宽，日期居中占满该列。
-        assert!(qt.contains("dt.setFixedWidth(64)"));
-        assert!(qt.contains("dt.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)"));
-        assert!(qt.contains("temp.setFixedWidth(64)"));
+        // 0.2.96「根据内容控制间距」：日期/温度/时段列均按文字实际宽度，
+        // 不再固定 64px —— 固定宽在浮光掠影窄卡里会把最右温度列挤出裁切。
+        assert!(qt.contains("dt.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)"),
+                "0.2.98 起日期列左对齐，同类型各行左边缘一致");
+        assert!(!qt.contains("dt.setFixedWidth(64)"),
+                "日期列不能固定宽，否则窄卡里最右温度列被挤出裁切");
+        assert!(!qt.contains("temp.setFixedWidth(64)"),
+                "温度列不能固定宽，否则 12°/8° 被裁成「1」");
+        // 0.2.94：七日展开区中列补逐小时天气，填掉截图里的空白区；
+        // 卡片宽度与行高不变，数据来自后端 hours（腾讯 forecast_1h）。
+        assert!(qt.contains("class WeatherHourCell(QWidget):"),
+                "七日行中列须有逐小时天气块");
+        assert!(qt.contains("SLOT_DEFS = ((\"早\", 8), (\"午\", 14), (\"晚\", 20))") &&
+                qt.contains("SLOT_DEFS_NARROW = ((\"早\", 8), (\"晚\", 20))"),
+                "中列须按早/午/晚固定时段渲染，浮光掠影/窄卡只显示早/晚两段");
+        assert!(qt.contains("def _hour_number(raw):") && qt.contains("def _day_slots(self, d, hours, day_date, style=None):"),
+                "须从腾讯/兜底小时串取小时并按天挑固定时段的代表天气");
+        assert!(qt.contains("hours = self.snap.get(\"hours\")") &&
+                qt.contains("\"hours\": hours"),
+                "逐小时数据须从快照读取并纳入七日行重建 key");
+        assert!(qt.contains("slots=slots"),
+                "七日行须接收固定时段数据并渲染在中列");
+        let wx = include_str!("weather.rs");
+        assert!(wx.contains("pub struct HourForecast") &&
+                wx.contains("pub hours: Vec<HourForecast>"),
+                "后端须提供逐小时预报字段");
+        assert!(wx.contains("&hourly=temperature_2m,weather_code"),
+                "Open-Meteo 兜底也须请求逐小时数据");
+        assert!(wx.contains(".take(48)"),
+                "须覆盖未来 48 小时，才能给当天早/午/晚各取到代表天气");
     }
 
     #[test]

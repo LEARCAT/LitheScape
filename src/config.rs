@@ -207,6 +207,8 @@ pub struct WeatherConfig {
     pub show_date: bool,
     /// 是否在天气卡片显示天气图标/温度/温度范围
     pub show_weather: bool,
+    /// 是否在天气卡片显示气象灾害预警（默认开启）
+    pub show_alerts: bool,
     /// 当前卡片风格 key：classic / minimal
     pub style: String,
     /// 每种卡片风格独立保存的 7 项配置（size/position/show_date/show_weather/
@@ -223,6 +225,8 @@ pub struct WeatherStyleCfg {
     pub position: String,
     pub show_date: bool,
     pub show_weather: bool,
+    /// 该风格是否显示预警信息（默认开启）
+    pub show_alerts: bool,
     pub time_font: String,
     #[serde(default)]
     pub time_font_scale: std::collections::HashMap<String, i32>,
@@ -237,6 +241,7 @@ impl Default for WeatherStyleCfg {
             position: "top-right".into(),
             show_date: true,
             show_weather: true,
+            show_alerts: true,
             time_font: String::new(),
             time_font_scale: std::collections::HashMap::new(),
             time_font_offset: std::collections::HashMap::new(),
@@ -258,6 +263,7 @@ impl WeatherConfig {
             position: self.position.clone(),
             show_date: self.show_date,
             show_weather: self.show_weather,
+            show_alerts: self.show_alerts,
             time_font: self.time_font.clone(),
             time_font_scale: self.time_font_scale.clone(),
             time_font_offset: self.time_font_offset.clone(),
@@ -265,12 +271,13 @@ impl WeatherConfig {
     }
 
     /// 把某套风格的配置应用到顶层生效字段（不存在则用默认）。
+    /// 卡片大小、卡片位置都是独立设置：切换风格既不改变 size，也不改变 position
+    /// （snapshot 仍保留旧字段兼容历史配置，但不再回写到顶层）。
     pub fn apply_style(&mut self, key: &str) {
         let s = self.styles.get(key).cloned().unwrap_or_default();
-        self.size = s.size;
-        self.position = s.position;
         self.show_date = s.show_date;
         self.show_weather = s.show_weather;
+        self.show_alerts = s.show_alerts;
         self.time_font = s.time_font;
         self.time_font_scale = s.time_font_scale;
         self.time_font_offset = s.time_font_offset;
@@ -293,6 +300,7 @@ impl Default for WeatherConfig {
             time_font_offset: std::collections::HashMap::new(),
             show_date: true,
             show_weather: true,
+            show_alerts: true,
             style: "classic".into(),
             styles: std::collections::HashMap::new(),
         }
@@ -434,7 +442,7 @@ pub fn fav_slideshow_timed(cfg: &FavSlideshow) -> bool {
 /// sec 允许 30 秒；login/wake 不按计时器切换，返回极大值。
 /// 其余限制在 1 分钟 ~ 365 天之间。
 pub fn fav_slideshow_secs(cfg: &FavSlideshow) -> u64 {
-    if cfg.unit == "login" || cfg.unit == "wake" {
+    if !fav_slideshow_timed(cfg) {
         return u64::MAX;
     }
     let n = cfg.interval.max(1);
@@ -702,13 +710,15 @@ mod tests {
         c.size = "small".into();
         c.show_date = false;
         c.styles.insert(c.style.clone(), c.snapshot_style());
-        // 切到 minimal：恢复默认（big / show_date=true）
+        // 切到 minimal：恢复该风格的日期/字体，但卡片大小与位置都保持原值
+        // （样式、大小、位置是三个独立设置，切换风格不得联动改 size/position）。
         let old = c.style.clone();
         c.styles.insert(old, c.snapshot_style());
         c.style = "minimal".into();
         c.apply_style("minimal");
-        assert_eq!(c.size, "big");
+        assert_eq!(c.size, "small");
         assert!(c.show_date);
+        assert_eq!(c.position, "top-right");
         // 城市/定位全局字段不受影响
         assert_eq!(c.city, "北京");
         assert_eq!(c.lat, 39.9);
@@ -716,14 +726,14 @@ mod tests {
         c.position = "bottom-right".into();
         c.time_font = "orbitron".into();
         c.styles.insert(c.style.clone(), c.snapshot_style());
-        // 切回 classic：应恢复 small/日期关/右上/默认字体
+        // 切回 classic：恢复日期关/默认字体，size/position 仍是各自独立设置的值
         c.style = "classic".into();
         c.apply_style("classic");
         assert_eq!(c.size, "small");
         assert!(!c.show_date);
-        assert_eq!(c.position, "top-right");
+        assert_eq!(c.position, "bottom-right");
         assert!(c.time_font.is_empty() || c.time_font == "default");
-        // 再切 minimal：保留之前的位置与字体
+        // 再切 minimal：位置保持用户独立设置的值，字体按风格恢复
         c.style = "minimal".into();
         c.apply_style("minimal");
         assert_eq!(c.position, "bottom-right");

@@ -45,6 +45,40 @@ pub struct DayForecast {
     pub min: f64,
 }
 
+/// 逐小时预报（腾讯 forecast_1h / Open-Meteo hourly）。前端填入七日展开区中列，
+/// 利用原本空白的栏位展示未来数小时的温度与天气变化。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HourForecast {
+    /// 腾讯原始 update_time（YYYYMMDDHHmmss）或 Open-Meteo 的 ISO 小时串
+    pub time: String,
+    pub temp: f64,
+    /// 天气码：腾讯码或 Open-Meteo WMO 码（由 source 区分）
+    pub code: i32,
+    /// 中文天气名（腾讯源有；Open-Meteo 源为空）
+    #[serde(default)]
+    pub desc: String,
+}
+
+/// 气象灾害预警（腾讯 alarm 接口）。前端按 level_code 着色：蓝色/黄色/橙色/红色。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WeatherAlert {
+    /// 预警类型，如"寒冷""暴雨""台风"
+    #[serde(default)]
+    pub type_name: String,
+    /// 级别名，如"蓝色""黄色""橙色""红色"
+    #[serde(default)]
+    pub level_name: String,
+    /// 级别码（腾讯：03 蓝 / 02 黄 / 01 橙 / 00 红），前端据此选颜色更可靠
+    #[serde(default)]
+    pub level_code: String,
+    /// 预警正文（气象台发布的完整描述）
+    #[serde(default)]
+    pub detail: String,
+    /// 发布时间（腾讯原始串，含时间戳与级别，取后段展示更友好）
+    #[serde(default)]
+    pub update_time: String,
+}
+
 /// 浮层展示用的完整天气快照
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WeatherSnapshot {
@@ -56,6 +90,12 @@ pub struct WeatherSnapshot {
     #[serde(default)]
     pub desc: String,
     pub days: Vec<DayForecast>,
+    /// 未来逐小时预报；七日展开区中列展示，腾讯失败时由 Open-Meteo 兜底
+    #[serde(default)]
+    pub hours: Vec<HourForecast>,
+    /// 当前生效的气象灾害预警；无预警为空数组（腾讯 alarm 源，Open-Meteo 兜底恒空）
+    #[serde(default)]
+    pub alerts: Vec<WeatherAlert>,
 }
 
 /// 内存缓存：10 分钟内重复请求直接复用，避免配置/窗口频繁读触发联网。
@@ -195,6 +235,18 @@ pub fn ensure_location() -> WeatherConfig {
 struct ForecastResp {
     current: Current,
     daily: Daily,
+    #[serde(default)]
+    hourly: Option<Hourly>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Hourly {
+    #[serde(default)]
+    time: Vec<String>,
+    #[serde(default)]
+    temperature_2m: Vec<f64>,
+    #[serde(default)]
+    weather_code: Vec<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,7 +275,36 @@ struct TencentData {
     #[serde(default)]
     observe: Option<TencentObserve>,
     #[serde(default)]
+    forecast_1h: std::collections::HashMap<String, TencentHour>,
+    #[serde(default)]
     forecast_24h: std::collections::HashMap<String, TencentDay>,
+    #[serde(default)]
+    alarm: Vec<TencentAlarm>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TencentHour {
+    #[serde(default)]
+    degree: String,
+    #[serde(default)]
+    update_time: String,
+    #[serde(default)]
+    weather: String,
+    #[serde(default)]
+    weather_code: String,
+}
+#[derive(Debug, Deserialize)]
+struct TencentAlarm {
+    #[serde(default)]
+    type_name: String,
+    #[serde(default)]
+    level_name: String,
+    #[serde(default)]
+    level_code: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    update_time: String,
 }
 #[derive(Debug, Deserialize)]
 struct TencentObserve {
@@ -268,7 +349,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
         return None;
     }
     let url = format!(
-        "https://wis.qq.com/weather/common?source=pc&weather_type=observe%7Cforecast_24h\
+        "https://wis.qq.com/weather/common?source=pc&weather_type=observe%7Cforecast_1h%7Cforecast_24h%7Calarm\
          &province={}&city={}",
         crate::weather::urlencode(admin),
         crate::weather::urlencode(city)
@@ -286,7 +367,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
     // 按日期过滤掉今天之前的，只保留今天起最多 7 天（与「七日天气」一致）。
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut entries: Vec<_> = data.forecast_24h.iter().collect();
-    entries.sort_by_key(|(_, d)| d.time.clone());
+    entries.sort_by(|a, b| a.1.time.cmp(&b.1.time));
     let mut days: Vec<DayForecast> = Vec::new();
     for (_k, d) in entries.into_iter() {
         if d.time.is_empty() || d.time < today {
@@ -304,6 +385,51 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
         }
     }
 
+    // 逐小时预报（覆盖未来 48 小时）：前端按「早/午/晚」固定时段从这一天里
+    // 取代表天气，横向铺满七日行中列。取全量 48 条才能覆盖今天/明天的各时段；
+    // 更早只取 7 条时，七日行每行只能挤一个不同时刻，既没有「当天变化」、
+    // 时间也看着不一致（0.2.94 用户反馈）。腾讯 forecast_1h 的键是 "0".."47"。
+    let mut hour_entries: Vec<_> = data.forecast_1h.iter().collect();
+    hour_entries.sort_by(|a, b| a.1.update_time.cmp(&b.1.update_time));
+    let now_hour = chrono::Local::now().format("%Y%m%d%H").to_string();
+    let mut hours: Vec<HourForecast> = hour_entries
+        .iter()
+        .filter(|(_, h)| h.update_time.len() >= 10 && &h.update_time[..10] >= now_hour.as_str())
+        .take(48)
+        .map(|(_, h)| HourForecast {
+            time: h.update_time.clone(),
+            temp: h.degree.parse::<f64>().unwrap_or(0.0),
+            code: tencent_code(&h.weather_code),
+            desc: h.weather.clone(),
+        })
+        .collect();
+    if hours.is_empty() {
+        hours = hour_entries
+            .iter()
+            .take(48)
+            .map(|(_, h)| HourForecast {
+                time: h.update_time.clone(),
+                temp: h.degree.parse::<f64>().unwrap_or(0.0),
+                code: tencent_code(&h.weather_code),
+                desc: h.weather.clone(),
+            })
+            .collect();
+    }
+
+    // 预警是可选增强：解析失败/无预警都不影响实况与七日。
+    let alerts: Vec<WeatherAlert> = data
+        .alarm
+        .iter()
+        .map(|a| WeatherAlert {
+            type_name: a.type_name.clone(),
+            level_name: a.level_name.clone(),
+            level_code: a.level_code.clone(),
+            detail: a.detail.clone(),
+            update_time: a.update_time.clone(),
+        })
+        .filter(|a| !a.type_name.is_empty() || !a.detail.is_empty())
+        .collect();
+
     let snap = WeatherSnapshot {
         city: city.to_string(),
         admin: admin.to_string(),
@@ -311,6 +437,8 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
         code: tencent_code(&obs.weather_code),
         desc: obs.weather,
         days,
+        hours,
+        alerts,
     };
     Some(snap)
 }
@@ -325,6 +453,7 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}\
          &current=temperature_2m,weather_code,is_day\
+         &hourly=temperature_2m,weather_code\
          &daily=weather_code,temperature_2m_max,temperature_2m_min\
          &forecast_days=7&timezone=Asia%2FShanghai"
     );
@@ -340,6 +469,27 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
             min: *data.daily.temperature_2m_min.get(i).unwrap_or(&0.0),
         })
         .collect();
+    // 兜底源也尽量提供逐小时：Open-Meteo 的 hourly 是 ISO 本地时间，按当前小时
+    // 起取 7 条，前端在七日展开区中列照常渲染；缺失时为空数组，布局自动回退。
+    let now_hour = chrono::Local::now().format("%Y-%m-%dT%H:00").to_string();
+    let hours: Vec<HourForecast> = data
+        .hourly
+        .as_ref()
+        .map(|h| {
+            h.time
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.as_str() >= now_hour.as_str())
+                .take(48)
+                .map(|(i, t)| HourForecast {
+                    time: t.clone(),
+                    temp: h.temperature_2m.get(i).copied().unwrap_or(0.0),
+                    code: h.weather_code.get(i).copied().unwrap_or(0),
+                    desc: String::new(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(WeatherSnapshot {
         city: city.to_string(),
         admin: admin.to_string(),
@@ -347,6 +497,8 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
         code: data.current.weather_code,
         desc: String::new(),
         days,
+        hours,
+        alerts: Vec::new(), // Open-Meteo 数值源无官方预警，兜底恒空
     })
 }
 
@@ -520,6 +672,59 @@ mod tests {
         assert_eq!(day1.time, "2026-12-01");
         assert_eq!(day1.max_degree, "26");
         assert_eq!(day1.min_degree, "19");
+    }
+
+    #[test]
+    fn tencent_forecast_1h_parses_into_snapshot() {
+        // 逐小时预报来自腾讯 forecast_1h；请求参数与快照字段缺一不可，
+        // 否则七日展开区中列拿不到数据，仍然一大片空白。
+        let src = include_str!("weather.rs");
+        assert!(src.contains("weather_type=observe%7Cforecast_1h%7Cforecast_24h%7Calarm"),
+                "腾讯请求须带 forecast_1h 才能拿到逐小时天气");
+        assert!(src.contains("pub hours: Vec<HourForecast>"),
+                "WeatherSnapshot 须把逐小时预报传给前端");
+        let body = r#"{"status":200,"data":{
+            "observe":{"degree":"14","weather":"多云","weather_code":"01"},
+            "forecast_1h":{
+                "0":{"degree":"14","update_time":"20261219020000","weather":"多云","weather_code":"01"},
+                "1":{"degree":"13","update_time":"20261219030000","weather":"小雨","weather_code":"07"}
+            },
+            "forecast_24h":{},"alarm":[]}}"#;
+        let r: TencentResp = serde_json::from_str(body).unwrap();
+        let d = r.data.unwrap();
+        let h = d.forecast_1h.get("1").unwrap();
+        assert_eq!(h.update_time, "20261219030000");
+        assert_eq!(h.degree, "13");
+        assert_eq!(h.weather, "小雨");
+        assert_eq!(tencent_code(&h.weather_code), 2);
+    }
+
+    #[test]
+    fn tencent_alarm_parses_into_snapshot() {
+        // 用东莞真实预警响应片段验证：请求须带 alarm、解析级别/类型/正文进快照。
+        let src = include_str!("weather.rs");
+        assert!(src.contains("weather_type=observe%7Cforecast_1h%7Cforecast_24h%7Calarm"),
+                "腾讯请求须带 alarm 类型才能拿到预警");
+
+        let body = r#"{"status":200,"data":{
+            "observe":{"degree":"18","weather":"阴","weather_code":"02"},
+            "forecast_24h":{},
+            "alarm":[{"city":"东莞市","type_name":"寒冷","level_name":"黄色","level_code":"02",
+                      "detail":"预计受强冷空气影响，气温明显下降。",
+                      "update_time":"202612181700592892寒冷黄色"}]}}"#;
+        let r: TencentResp = serde_json::from_str(body).unwrap();
+        let d = r.data.unwrap();
+        assert_eq!(d.alarm.len(), 1);
+        let a = &d.alarm[0];
+        assert_eq!(a.type_name, "寒冷");
+        assert_eq!(a.level_name, "黄色");
+        assert_eq!(a.level_code, "02");
+        assert!(a.detail.contains("强冷空气"));
+        // 快照须带 alerts 字段，且兜底源恒空。
+        assert!(src.contains("pub alerts: Vec<WeatherAlert>"),
+                "WeatherSnapshot 须对外暴露 alerts 给前端");
+        assert!(src.contains("alerts: Vec::new()"),
+                "Open-Meteo 兜底无官方预警，须给空数组");
     }
 
     #[test]

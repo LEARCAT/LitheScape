@@ -333,6 +333,9 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             std::thread::spawn(move || check_update(tx));
         }
         ID_QUIT => {
+            // 桌面天气卡片与画廊同属 Qt 常驻子进程，主程序 exit 不会带走它；
+            // 先通知它一起退出，否则用户看到「软件退了、卡片还在」。
+            crate::gallery::quit_qt_gallery();
             std::process::exit(0);
         }
         _ => {}

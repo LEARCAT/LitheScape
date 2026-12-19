@@ -406,11 +406,13 @@ pub fn sync_dde_restore_wallpaper(uri: &str) {
         Err(_) => return,
     };
     if let Some(groups) = root.as_array_mut() {
+        let uri_key = "uri".to_string();
+        let uri_value = serde_json::Value::String(uri.to_string());
         for g in groups.iter_mut() {
             if let Some(infos) = g.get_mut("wallpaperInfo").and_then(|v| v.as_array_mut()) {
                 for info in infos.iter_mut() {
                     if let Some(obj) = info.as_object_mut() {
-                        obj.insert("uri".to_string(), serde_json::Value::String(uri.to_string()));
+                        obj.insert(uri_key.clone(), uri_value.clone());
                     }
                 }
             }
@@ -422,6 +424,78 @@ pub fn sync_dde_restore_wallpaper(uri: &str) {
             let _ = fs::rename(&tmp, &path);
         }
     }
+}
+
+/// 推出「上次成功设置的壁纸」的本地路径。
+///
+/// 用于开机校准 DDE 恢复表：新壁纸还没下载下来时，必须让恢复表里全是上次那张，
+/// 绝不能残留指向 /usr/share/wallpapers/... 的系统壁纸脏记录（否则 DDE 开机按
+/// 恢复表恢复时会把壁纸切成系统默认）。按 state.last_date 匹配：
+///   1) 每日壁纸：本地归档里 bing_{enddate}_*.jpg（enddate 为 8 位日期）；
+///   2) 收藏/本地图：历史与收藏里 enddate 命中、且 image_url 是存在的 file:// 路径。
+/// 返回 None 表示找不到可靠的旧壁纸，此时调用方应跳过校准，绝不用空值写表。
+pub fn last_known_wallpaper() -> Option<PathBuf> {
+    let st: State = load_state();
+    if st.last_date.is_empty() {
+        return None;
+    }
+    let date = &st.last_date;
+
+    // 1) 每日壁纸：按日期前缀在归档目录里找已下载的 jpg（UHD 优先）。
+    if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+        let dir = save_dir();
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut hits: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.starts_with(&format!("bing_{date}_")) && n.ends_with(".jpg"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            // 同日多档时优先 UHD，保证清晰度与之前一致。
+            hits.sort_by(|a, b| {
+                let ah = a.to_string_lossy().contains("_UHD.jpg");
+                let bh = b.to_string_lossy().contains("_UHD.jpg");
+                bh.cmp(&ah)
+            });
+            if let Some(p) = hits.into_iter().next() {
+                return Some(p);
+            }
+        }
+    }
+
+    // 2) 收藏/本地图：enddate 命中且 file:// 路径仍存在。
+    for item in load_history().into_iter().chain(crate::config::load_favorites()) {
+        if item.meta.enddate != *date {
+            continue;
+        }
+        if let Some(p) = item.image_url.strip_prefix("file://") {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    None
+}
+
+/// 开机时无条件把 DDE 恢复表校准为「上次成功设置的壁纸」。
+///
+/// 与 sync_dde_restore_wallpaper 的区别：后者只在 set_wallpaper 成功时被调用，
+/// 新壁纸下载失败时不会执行，导致恢复表里残留历史脏记录（如 DBus 超时写入的
+/// 系统壁纸 uri）。开机先跑这个，即使新壁纸没下载下来，DDE 按恢复表恢复的也是
+/// 上次那张，不会闪成系统壁纸；等下载完成 apply/set_wallpaper 再切成新的。
+pub fn calibrate_restore_on_boot() {
+    let Some(path) = last_known_wallpaper() else {
+        return; // 找不到可靠旧壁纸，保持恢复表原样，绝不用空值写坏
+    };
+    let uri = format!("file://{}", path.display());
+    sync_dde_restore_wallpaper(&uri);
+    eprintln!("[info] 开机已校准 DDE 恢复表为上次壁纸: {uri}");
 }
 
 /// 用户主动设壁纸后，重置收藏轮播的计时基准。
@@ -783,6 +857,34 @@ mod tests {
     }
 
     #[test]
+    fn boot_calibrates_restore_table_even_if_download_fails() {
+        // 回归：新壁纸没下载下来时，DDE 按恢复表恢复会读到历史脏记录
+        // （DBus 超时写入的系统壁纸 uri），开机先昨天的、后闪成系统默认。
+        // 必须在启动线程尝试下载/切换之前，无条件把恢复表校准为上次壁纸。
+        let src = include_str!("bing.rs");
+        let start = src.find("pub fn last_known_wallpaper").unwrap();
+        let end = src.find("/// 用户主动设壁纸后").unwrap();
+        let block = &src[start..end];
+        assert!(block.contains("pub fn calibrate_restore_on_boot()"),
+                "须提供开机校准入口");
+        assert!(block.contains("let Some(path) = last_known_wallpaper() else"),
+                "找不到可靠旧壁纸时须跳过，绝不用空值写恢复表");
+        assert!(block.contains("sync_dde_restore_wallpaper(&uri)"),
+                "校准须复用恢复表统一逻辑，覆盖所有工作区/显示器条目");
+        // 上次壁纸须能按 state.last_date 从本地归档反推，不依赖网络。
+        assert!(block.contains("bing_{date}_") && block.contains("date.bytes().all"),
+                "须按 8 位日期前缀在本地归档找上次每日壁纸");
+        assert!(block.contains("strip_prefix(\"file://\")"),
+                "收藏/本地图的 file:// 路径也须能反推");
+
+        let main_src = include_str!("main.rs");
+        let cal = main_src.find("bing::calibrate_restore_on_boot()").unwrap();
+        let apply = main_src.find("tray::spawn_startup_apply").unwrap();
+        assert!(cal < apply,
+                "恢复表校准必须在启动换壁纸线程之前执行，先清脏记录");
+    }
+
+    #[test]
     fn dde_restore_table_all_entries_aligned() {
         // 回归：DDE 开机按 config.json 的「工作区+显示器」分别恢复壁纸，
         // SetCurrentWorkspaceBackground 只更新当前工作区那一条，导致重启后
@@ -791,8 +893,9 @@ mod tests {
         let src = include_str!("bing.rs");
         let start = src.find("pub fn sync_dde_restore_wallpaper").unwrap();
         let sync = &src[start..];
-        assert!(sync.contains("obj.insert(\"uri\".to_string()"),
-                "须把恢复表每条记录的 uri 改成当前壁纸");
+        assert!(sync.contains("let uri_value = serde_json::Value::String(uri.to_string())") &&
+                sync.contains("obj.insert(uri_key.clone(), uri_value.clone())"),
+                "须把恢复表每条记录的 uri 改成当前壁纸（键值提到循环外复用，避免重复分配）");
         assert!(sync.contains("g.get_mut(\"wallpaperInfo\")"),
                 "须覆盖 index+monitorName 与 onlyIndex 两组 wallpaperInfo");
         assert!(sync.contains("fs::rename(&tmp, &path)"),

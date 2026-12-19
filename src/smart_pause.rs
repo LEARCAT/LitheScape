@@ -91,9 +91,8 @@ fn set_paused(paused: bool, reason: &str) {
 
 /// 手动清除暂停（关闭功能时立即调用，不必等下一轮检测）。
 pub fn clear_pause() {
-    if is_paused() {
-        set_paused(false, "功能已关闭");
-    }
+    // set_paused 内部已对「状态未变」早退，无需再查一次（也消除 TOCTOU 窗口）。
+    set_paused(false, "功能已关闭");
 }
 
 /// 常驻检测线程，每 2 秒检查一次。关闭功能时立即清除暂停状态。
@@ -105,11 +104,10 @@ pub fn spawn_smart_pause() {
             clear_pause();
             continue;
         }
+        // set_paused 自带幂等早退，直接按检测结果调用即可。
         if detect() {
-            if !is_paused() {
-                set_paused(true, "窗口最大化");
-            }
-        } else if is_paused() {
+            set_paused(true, "窗口最大化");
+        } else {
             set_paused(false, "窗口已恢复");
         }
     });
