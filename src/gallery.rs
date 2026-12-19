@@ -2154,10 +2154,26 @@ mod tests {
         assert!(qt.contains("self._align_alert_to_time(self.m3_time, 0)") &&
                 qt.contains("self._align_alert_to_time(self.lbl_time, alert_tx)"),
                 "极致简约与浮光掠影都必须把预警胶囊/正文对齐时间墨迹左缘");
+        assert!(qt.contains("wlay = self.week.layout()") &&
+                qt.contains("week_left = max(0, left - DAY_ROW_GUTTER)") &&
+                qt.contains("wlay.setContentsMargins(week_left, wcm.top(), wcm.right(), wcm.bottom())"),
+                "七日天气星期列必须与预警共用时间墨迹缩进，否则极简大卡里比胶囊更靠左");
         assert!(qt.contains("def _alert_time_indent_target(self)") &&
                 qt.contains("self._alert_time_bearing = left") &&
-                qt.contains("self._alert_time_indent_target() != getattr("),
-                "时间首位 bearing 随小时变化时须重排预警，避免整点后错位");
+                qt.contains("self._alert_time_indent_target() != getattr(") &&
+                qt.contains("getattr(self, \"expanded\", False)"),
+                "时间首位 bearing 随小时变化时须重排预警和七日行，无预警但展开时也要重排");
+        // 切标签卡顿：另一视图的大图在线程里预取，只填缓存不改显示；
+        // 缩略图整批建好再统一刷新，避免逐张 addWidget 的中间绘制。
+        assert!(qt.contains("class MainImagePrefetchTask(QRunnable)") &&
+                qt.contains("def _prefetch_other_view_main(self)") &&
+                qt.contains("QTimer.singleShot(0, self._prefetch_other_view_main)") &&
+                qt.contains("self.pix_cache[key] = pm"),
+                "首次切标签不该在主线程同步下载/解码 4K 原图，须后台预取且只入缓存");
+        assert!(qt.contains("self.setUpdatesEnabled(False)") &&
+                qt.contains("self._render_thumbs()") &&
+                qt.contains("self.setUpdatesEnabled(True)"),
+                "缩略图网格须整批刷新，避免切标签时逐卡重绘");
     }
 
     #[test]

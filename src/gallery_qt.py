@@ -514,6 +514,8 @@ THUMB_ROWS = 4
 # 只给视口前后各一行预加载缩略图：收藏上百张时不再一次性读几百 MB 原图。
 THUMB_BUFFER_ROWS = 1
 THUMB_DISK_CACHE = os.path.expanduser("~/.cache/lithescape/thumbs")
+# 七日行自身左右内边距：对齐时间墨迹时要先扣掉它，否则星期列会多右移 4px。
+DAY_ROW_GUTTER = 4
 
 
 def _thumb_metrics(avail):
@@ -931,6 +933,38 @@ class ThumbLoadTask(QRunnable):
         except Exception:
             # 失败也要发信号，让主线程清掉 in-flight 标记，下次弹窗可重试。
             self.signals.loaded.emit(self.key, self.gen, empty)
+
+
+class MainImageSignals(QObject):
+    """后台预取大图的信号载体：loaded(key, QImage)。"""
+    loaded = pyqtSignal(str, object)
+
+
+class MainImagePrefetchTask(QRunnable):
+    """空闲时预取另一视图的当前大图，只入内存缓存、绝不改当前显示。
+
+    切「每日壁纸/我的收藏」第一次进入某张图时，_load_main 原本在主线程
+    同步 GET /img 再解码 4K 原图（实测约 190ms），这就是用户感知的卡顿。
+    后台先把它取回来，切标签时直接命中 pix_cache，界面零阻塞。
+    """
+    def __init__(self, idx, key, signals):
+        super().__init__()
+        self.idx = idx
+        self.key = key
+        self.signals = signals
+        self.setAutoDelete(True)
+
+    def run(self):
+        empty = QImage()
+        try:
+            data = http_get("/img/%d.jpg" % self.idx, timeout=15)
+            img = QImage()
+            if img.loadFromData(data):
+                self.signals.loaded.emit(self.key, img)
+                return
+        except Exception:
+            pass
+        self.signals.loaded.emit(self.key, empty)
 
 
 class NativeFileDialog(QObject):
@@ -1445,7 +1479,7 @@ class WeatherDayRow(QWidget):
         # 间距按字号缩放，两种风格、大小卡观感一致。
         font_px = wx_row_font_px(small)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(4, 0, 4, 0)
+        lay.setContentsMargins(DAY_ROW_GUTTER, 0, DAY_ROW_GUTTER, 0)
         lay.setSpacing(3 if small else 4)
         lab = QLabel(label)
         lab.setFixedWidth(36 if small else 40)
@@ -1586,10 +1620,11 @@ class WeatherOverlay(QWidget):
         return tx + self._time_left_bearing(self.lbl_time)
 
     def _align_alert_to_time(self, label, label_x=0):
-        """把预警区左边缘对齐上方时间数字的可见左缘。
+        """把预警区与七日区左边缘对齐上方时间数字的可见左缘。
 
         label_x 是时间 label 相对卡片内容区左边缘的 x（天气隐藏时经典风格
-        会把时间右移）。只改 alert_box 的左内边距，卡片宽度与其它内容不变。
+        会把时间右移）。只改左内边距：预警正文在基准宽度内换行，七日行的
+        中间 stretch 吸收收窄的宽度，最右温度列仍贴卡片右缘，卡片宽度不变。
         """
         try:
             lay = self.alert_box.layout()
@@ -1598,6 +1633,14 @@ class WeatherOverlay(QWidget):
             self._alert_time_bearing = left
             if cm.left() != left:
                 lay.setContentsMargins(left, cm.top(), cm.right(), cm.bottom())
+            # 七日天气同样跟时间墨迹左对齐：用户 0.2.99 反馈极简大卡里
+            # 「今天/明天」比胶囊更靠左。与预警共用同一个缩进值，换字体、
+            # 整点首位数字变化后一起重排，无需逐款手调。
+            wlay = self.week.layout()
+            wcm = wlay.contentsMargins()
+            week_left = max(0, left - DAY_ROW_GUTTER)
+            if wcm.left() != week_left:
+                wlay.setContentsMargins(week_left, wcm.top(), wcm.right(), wcm.bottom())
         except Exception:
             _write_exception("_align_alert_to_time")
 
@@ -2531,10 +2574,14 @@ class WeatherOverlay(QWidget):
                     self._apply_geometry()
             except Exception:
                 pass
-        # 时间首位数字的左侧 bearing 会随小时变化（如 11→12），预警左对齐
-        # 也要跟着重排；只在 bearing 真变化时才算，避免每分钟无谓刷新。
-        if (self.isVisible() and getattr(self, "_alerts", None) and
-                bool((self.cfg or {}).get("show_alerts", True))):
+        # 时间首位数字的左侧 bearing 会随小时变化（如 11→12），预警和七日
+        # 行的左对齐都要跟着重排；只在 bearing 真变化时才算，避免每分钟刷新。
+        # 无预警但展开七日时同样需要重排，不能只按 show_alerts 判断。
+        _need_indent = bool(
+            (getattr(self, "_alerts", None) and
+             bool((self.cfg or {}).get("show_alerts", True))) or
+            getattr(self, "expanded", False))
+        if self.isVisible() and _need_indent:
             try:
                 if self._alert_time_indent_target() != getattr(
                         self, "_alert_time_bearing", None):
@@ -4230,6 +4277,10 @@ class Gallery(QWidget):
         self._thumb_pool.setMaxThreadCount(4)
         self._thumb_signals = ThumbLoadSignals()
         self._thumb_signals.loaded.connect(self._on_thumb_loaded)
+        # 另一视图大图预取：只填 pix_cache，不改显示，切标签不再同步读 4K 原图。
+        self._main_signals = MainImageSignals()
+        self._main_signals.loaded.connect(self._on_main_prefetched)
+        self._main_prefetch_inflight = set()
         # 0.2.87：设壁纸 /set 走后台线程，切页不再等后端写桌面那一下。
         self._http_pool = QThreadPool(self)
         self._http_pool.setMaxThreadCount(2)
@@ -5606,7 +5657,13 @@ class Gallery(QWidget):
         self._update_nav_enabled()
         # 问号只在有故事链接的必应图上出现；本地导入图没有故事，直接隐藏。
         self.photo_story.setVisible(bool(it.get("s")) and not is_local)
-        self._render_thumbs()
+        # 批量刷新缩略图网格：先关更新，整批卡片建好后再一次性重绘，
+        # 避免逐张 addWidget 触发中间绘制造成切标签时顿一下。
+        self.setUpdatesEnabled(False)
+        try:
+            self._render_thumbs()
+        finally:
+            self.setUpdatesEnabled(True)
         self._load_main()
         QTimer.singleShot(0, self.apply_current)
         # 布局在事件循环里才稳定：延迟重算大图尺寸并重新摆放叠层，
@@ -5617,6 +5674,39 @@ class Gallery(QWidget):
         # 59px；等布局真正稳定后再补一次，否则大图会永久停在细带状态。
         QTimer.singleShot(150, self._reapply_photo_size)
         QTimer.singleShot(150, self._place_nav)
+        # 空闲预取另一视图的当前大图：第一次切标签时不再同步下载/解码 4K 原图。
+        QTimer.singleShot(0, self._prefetch_other_view_main)
+
+    def _prefetch_other_view_main(self):
+        """后台预取另一标签当前壁纸原图，只入缓存不改显示。
+
+        目标按该视图记忆的壁纸 id 定位（与 _restore_cur 一致），没记忆就取
+        最后一张；已在缓存或在途的直接跳过，避免重复下载。
+        """
+        if self.view not in ("all", "fav"):
+            return
+        other = "fav" if self.view == "all" else "all"
+        v = [x for x in self.items
+             if (bool(x.get("f")) if other == "fav"
+                 else not str(x.get("d", "")).startswith("local_"))]
+        if not v:
+            return
+        target = self.cur_id.get(other)
+        it = next((x for x in v if x.get("i") == target), None) or v[-1]
+        key, idx = it.get("d", ""), it.get("i", 0)
+        if not key or key in self.pix_cache or key in self._main_prefetch_inflight:
+            return
+        self._main_prefetch_inflight.add(key)
+        self._thumb_pool.start(MainImagePrefetchTask(idx, key, self._main_signals))
+
+    def _on_main_prefetched(self, key, qimage):
+        """预取完成（主线程）：仅入缓存，当前显示的图绝不被换掉。"""
+        self._main_prefetch_inflight.discard(key)
+        if qimage.isNull():
+            return
+        pm = QPixmap.fromImage(qimage)
+        if not pm.isNull():
+            self.pix_cache[key] = pm
 
     def _clear_thumbs(self):
         while self.thumb_layout.count():
