@@ -69,7 +69,7 @@ sudo apt install python3 python3-pyqt5 xdotool
 
 ![壁纸画廊 - 我的收藏与自动更换](screenshots/gallery-favorites.png)
 
-**桌面天气浮层 — 极致简约风格**（时间 ｜ 竖细线 ｜ 天气横向排开，无底色；图中卡片风格为「极致简约」）：
+**桌面天气浮层 — 极致简约风格**（时间 ｜ 竖细线 ｜ 天气横向排开，无底色；图中卡片风格为「极致简约」，下方带气象预警胶囊与详情）：
 
 ![桌面天气浮层 - 极致简约风格](screenshots/weather-compact.png)
 
