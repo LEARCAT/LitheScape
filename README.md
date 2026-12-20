@@ -2,7 +2,7 @@
 
 一个为 **deepin V25** 编写的桌面壁纸与天气应用。Rust 单二进制 + zbus 直连 SNI，不依赖 GTK / AppIndicator；壁纸画廊为 **PyQt5 原生窗口**，托盘常驻，支持必应每日壁纸、收藏壁纸轮播与桌面天气浮层。
 
-- 当前版本：**0.2.99**
+- 当前版本：**0.3.0**
 - 适用环境：deepin V25、amd64（二进制依赖 GLIBC 2.34 及以上）
 - 许可证：[GPL-3.0-or-later](LICENSE)
 
@@ -79,12 +79,12 @@ sudo apt install python3 python3-pyqt5 xdotool
 
 ## 安装
 
-图形方式：双击 `lithescape_0.2.99_amd64.deb`，用系统安装器安装。
+图形方式：双击 `lithescape_0.3.0_amd64.deb`，用系统安装器安装。
 
 命令行方式：
 
 ```bash
-sudo dpkg -i lithescape_0.2.99_amd64.deb
+sudo dpkg -i lithescape_0.3.0_amd64.deb
 sudo apt install -f        # 如提示缺依赖，自动补齐
 ```
 
@@ -101,7 +101,7 @@ sudo apt install -f        # 如提示缺依赖，自动补齐
 点托盘菜单「软件更新」后会**立刻弹出通知**，全程在**同一条通知**上原地更新（不刷屏）：正在检查 → 发现新版本 → 下载进度条（百分比）→ 下载完成、正在安装。随后程序会：
 
 1. 同时检查 Gitee 与 GitHub 两端 Release，版本号取两者较高者（与 LitheZones 对齐）
-2. 下载 deb 到 `~/.cache/lithescape/`，装完即清理，不长期堆积
+2. 下载 deb 到 `~/.cache/lithescape/` 后先校验 `.deb.sha256` 摘要（不匹配即丢弃、拒绝安装），装完即清理，不长期堆积
 3. 旧进程先退出释放 D-Bus 单实例锁，再由独立 `--apply-update` 助手进程安装
 4. 助手依次尝试 `sudo -n`（免密静默）→ `pkexec`（弹一次系统密码框）→ `xdg-open`（交给系统安装器）。密码不经过本程序。
 5. 装完即自动启动由 deb 的 postinst 保证，不依赖旧托盘进程

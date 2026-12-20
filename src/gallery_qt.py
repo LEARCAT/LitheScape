@@ -3201,7 +3201,7 @@ class CheckIcon(QWidget):
 
 # 0.2.99「关于」板块：版本号单一来源为 Cargo.toml；这里是 HTTP 不可用时的兜底，
 # gallery.rs 有断言锁定该常量与 Cargo.toml 版本一致，避免升版本漏改。
-APP_VERSION = "0.2.99"
+APP_VERSION = "0.3.0"
 
 
 class SettingsAbout(QWidget):

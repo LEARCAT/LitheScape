@@ -1,5 +1,5 @@
 Package: lithescape
-Version: 0.2.99
+Version: 0.3.0
 Section: utils
 Priority: optional
 Architecture: amd64

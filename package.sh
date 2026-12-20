@@ -77,3 +77,9 @@ DEB="$OUT_DIR/lithescape_${VERSION}_amd64.deb"
 dpkg-deb --build --root-owner-group deb "$DEB"
 echo "==> 已生成 $DEB"
 dpkg-deb -I "$DEB"
+
+# 生成 SHA256 校验文件（0.3.0 更新器校验用）。
+# 与 deb 同目录、同文件名加 .sha256 后缀；发布时须与 deb 一起作为 Release asset 上传。
+# 标准 sha256sum 格式："<64位摘要>  <文件名>"，用户也能用 sha256sum -c 手动校验。
+(cd "$OUT_DIR" && sha256sum "lithescape_${VERSION}_amd64.deb" > "lithescape_${VERSION}_amd64.deb.sha256")
+echo "==> 已生成 $DEB.sha256"

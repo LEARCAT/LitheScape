@@ -1,3 +1,11 @@
+lithescape (0.3.0) unstable; urgency=medium
+
+  * 更新器安全加固：下载后校验 .deb.sha256 摘要（不匹配即丢弃安装包），
+    安装前备份当前二进制，失败自动回滚。
+  * 打包脚本生成 .sha256 校验文件，随 Release 一同发布。
+
+ -- 李军 <bodi@localhost>  Mon, 21 Dec 2026 02:00:00 +0800
+
 lithescape (0.2.99) unstable; urgency=medium
 
   * 「预警信息」设置行补上与其它设置同款的 Lucide 线性图标。

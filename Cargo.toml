@@ -1,6 +1,6 @@
 [package]
 name = "lithescape"
-version = "0.2.99"
+version = "0.3.0"
 edition = "2021"
 description = "LitheScape daily wallpaper tray app for deepin V25"
 
