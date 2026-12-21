@@ -1742,6 +1742,18 @@ mod tests {
     }
 
     #[test]
+    fn package_script_uses_release_binary_and_checks_version() {
+        // 打包必须只认 target/release 编译产物，且校验二进制自报版本与 Cargo.toml
+        // 一致。曾因探测根目录同名旧文件，把 v0.2.99 打进 0.3.0 的 deb，
+        // 更新器反复提示"有新版本"（2026-12-21 踩坑）。
+        let pkg = include_str!("../package.sh");
+        assert!(pkg.contains("target/release/lithescape"),
+                "package.sh 必须从 target/release 取编译产物，不能取仓库根的历史拷贝");
+        assert!(pkg.contains("BIN_VER") && pkg.contains("自报版本"),
+                "package.sh 必须校验二进制 --version 与 Cargo.toml 版本一致");
+    }
+
+    #[test]
     fn time_font_scale_offset_are_per_font() {
         // 配置字段（按字体 map）+ 路由写入 + Qt 三处消费，缺一不可。
         let cfg = include_str!("config.rs");

@@ -25,18 +25,21 @@ BINARY_MTIME=0
 for cand in "$REPO_ROOT" "$DEV_ROOT"; do
     [ -f "$cand/Cargo.toml" ] || continue
     [ -z "$SRC_ROOT" ] && SRC_ROOT="$cand"
-    if [ -f "$cand/lithescape" ]; then
-        # 两个目录可能各有一份历史产物，必须取最后编译的那份，
-        # 否则会把发布仓库里的旧二进制打进新版本（曾踩过此坑）。
-        mtime=$(stat -c %Y "$cand/lithescape" 2>/dev/null || echo 0)
+    # 编译产物只认 target/release/lithescape —— 这是 cargo 真正的输出。
+    # 绝不认仓库/开发目录根的同名文件：那是历史遗留拷贝，曾把 v0.2.99
+    # 的旧二进制打进 0.3.0 的 deb，导致 deb 元数据与二进制自报版本不符、
+    # 更新器反复提示"有新版本"（2026-12-21 踩坑）。
+    bin="$cand/target/release/lithescape"
+    if [ -f "$bin" ]; then
+        mtime=$(stat -c %Y "$bin" 2>/dev/null || echo 0)
         if [ "$mtime" -gt "$BINARY_MTIME" ]; then
             BINARY_MTIME="$mtime"
-            BINARY="$cand/lithescape"
+            BINARY="$bin"
         fi
     fi
 done
 [ -n "$SRC_ROOT" ] || { echo "找不到源码根目录（Cargo.toml）"; exit 1; }
-[ -n "$BINARY" ] || { echo "找不到编译产物，请先运行 ./build.sh"; exit 1; }
+[ -n "$BINARY" ] || { echo "找不到编译产物 target/release/lithescape，请先运行 cargo build --release"; exit 1; }
 echo "==> 使用编译产物: $BINARY ($(date -d "@$BINARY_MTIME" '+%F %T'))"
 cd "$SRC_ROOT"
 
@@ -44,6 +47,14 @@ cd "$SRC_ROOT"
 VERSION=$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' Cargo.toml)
 [ -n "$VERSION" ] || { echo "无法从 Cargo.toml 读取版本号"; exit 1; }
 echo "==> 打包版本: $VERSION"
+
+# 防回归：二进制自报版本必须与 Cargo.toml 一致，否则更新器会反复提示更新。
+# --version 形如 "lithescape v0.3.0"，解析出 v 后的数字段即可。
+BIN_VER=$("$BINARY" --version 2>/dev/null | sed -n 's/.*v\([0-9][0-9.]*\).*/\1/p')
+if [ -n "$BIN_VER" ] && [ "$BIN_VER" != "$VERSION" ]; then
+    echo "错误：编译产物自报版本 $BIN_VER 与 Cargo.toml 版本 $VERSION 不一致，请先重新编译" >&2
+    exit 1
+fi
 
 cp "$BINARY" deb/usr/bin/lithescape
 chmod 755 deb/usr/bin/lithescape
