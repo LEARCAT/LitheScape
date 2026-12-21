@@ -5747,6 +5747,11 @@ class Gallery(QWidget):
         # 切视图后旧任务的结果一律丢弃，避免回填到错卡片。
         self._thumb_gen += 1
         gen = self._thumb_gen
+        # 代数切换：旧任务结果作废，必须先清空在途标记。否则上一轮 render
+        # 提交的 key 仍占着 _thumb_inflight，新一轮 _ensure_thumb_tasks 会跳过
+        # 它们；旧任务回来又因 gen 不匹配被丢弃 —— 卡片永久空白，直到关闭
+        # 面板重开才重新加载（收藏库旧壁纸偶发空白的根因）。
+        self._thumb_inflight.clear()
         for k, it in enumerate(v):
             key = it.get("d", "")
             pm = self.thumb_cache.get(key)
@@ -5813,9 +5818,11 @@ class Gallery(QWidget):
 
     def _on_thumb_loaded(self, key, gen, qimage):
         """后台加载完成（主线程执行）：转 QPixmap、入缓存、填充对应卡片。"""
-        self._thumb_inflight.discard(key)
         if gen != self._thumb_gen:
-            return   # 视图已切换，丢弃旧结果
+            # 视图已切换，丢弃旧结果；不动在途标记——新一轮渲染已清空整集，
+            # 此处若 discard 会误删同 key 的新任务标记，导致重复提交。
+            return
+        self._thumb_inflight.discard(key)
         pm = QPixmap.fromImage(qimage)
         if pm.isNull():
             return

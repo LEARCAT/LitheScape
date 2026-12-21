@@ -2174,6 +2174,19 @@ mod tests {
                 qt.contains("self._render_thumbs()") &&
                 qt.contains("self.setUpdatesEnabled(True)"),
                 "缩略图网格须整批刷新，避免切标签时逐卡重绘");
+        // 收藏库旧壁纸偶发空白：_render_thumbs 每次递增 gen 作废旧任务，
+        // 若不清空 _thumb_inflight，上一轮在途 key 会挡住新一轮任务提交，
+        // 旧任务回来又因 gen 不匹配被丢弃，卡片要关面板重开才显示。
+        assert!(qt.contains("self._thumb_gen += 1") &&
+                qt.contains("self._thumb_inflight.clear()"),
+                "视图代数递增后必须清空在途标记，否则旧 key 挡住新任务，收藏缩略图卡住");
+        // gen 不匹配时旧任务必须先行 return，且不能 discard 同 key 的新任务标记。
+        let on_loaded = qt.split("def _on_thumb_loaded").nth(1).unwrap_or("")
+                           .split("\n    def ").next().unwrap_or("");
+        assert!(on_loaded.contains("if gen != self._thumb_gen:") &&
+                on_loaded.find("if gen != self._thumb_gen:").unwrap_or(usize::MAX)
+                    < on_loaded.find("self._thumb_inflight.discard(key)").unwrap_or(usize::MAX),
+                "旧代任务返回时须先判 gen 且不得误清新任务的在途标记");
     }
 
     #[test]
