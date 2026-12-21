@@ -2128,7 +2128,7 @@ mod tests {
                 qt.contains("(self.set_about, \"\")"),
                 "功能设置须新增「关于」板块");
         for text in ["轻格壁纸 LitheScape", "版权 © 2026 LitheSoft", "作者：LEARCAT",
-                     "https://lithesoft.funirst.com", "https://gitee.com/learcat/lithescape",
+                     "https://www.lithesoft.com/", "https://gitee.com/learcat/lithescape",
                      "https://github.com/learcat/lithescape", "GPL-3.0-or-later",
                      "本程序基于 Rust、Qt 开发。", "开源免费，欢迎自由使用、学习与分发。",
                      "本软件不提供任何担保，使用风险由使用者自行承担。"] {
