@@ -333,6 +333,8 @@ async fn main() -> zbus::Result<()> {
     tray::spawn_preview_loader(shared.clone());
     // 启动即切每日壁纸（后台线程，不阻塞托盘）
     tray::spawn_startup_apply(shared.clone());
+    // 开机壁纸兜底：DDE 启动稳定后复查脏恢复表并补设，防止桌面停在系统默认壁纸
+    bing::spawn_boot_restore_guard();
     tray::spawn_periodic(shared.clone());
     tray::spawn_favorite_rotation(shared.clone());
     // 智能暂停：窗口最大化时暂停轮换，常驻检测。
