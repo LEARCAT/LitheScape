@@ -30,8 +30,6 @@ const SINGLE_INSTANCE_NAME: &str = "com.deepin.LitheScape";
 )]
 trait StatusNotifierWatcher {
     fn register_status_notifier_item(&self, service: &str) -> zbus::Result<()>;
-    #[zbus(property)]
-    fn is_status_notifier_host_registered(&self) -> zbus::Result<bool>;
 }
 
 /// 拉起当前可执行文件的新实例（setsid 脱离会话，父进程退出后仍存活）。

@@ -373,6 +373,33 @@ def _widest_time_width(font):
         return float(max(16, font.pixelSize())) * 3.2
 
 
+def _fixed_digit_width(font, template):
+    """按「最宽数字模板」测固定宽度，供温度/范围等数字 label 钉宽防跳动。
+
+    模板里每个 '8' 代表一个数字位，按 0~9 中最宽的数字计宽，其余字符
+    （负号 / ° / 月 / 日 / · 等）按字体实际宽度累加。这样温度从 9° 变
+    10°、范围从 9°/3° 变 12°/8° 时，label 宽度恒定、卡片与相邻元素不移位。
+    与 _widest_time_width 同理：某些字体 0 比 8 宽，取最宽数字才不会裁字。
+    """
+    try:
+        fm = QFontMetricsF(font)
+        digit = max(fm.width(str(d)) for d in range(10))
+        return max(1, int(math.ceil(sum(digit if c == "8" else fm.width(c)
+                                       for c in template))))
+    except Exception:
+        return float(max(12, font.pixelSize())) * 0.7 * len(template)
+
+
+# 天气数字定宽模板：'8' 代表一个数字位，按 0~9 最宽数字计宽（见 _fixed_digit_width）。
+# 温度覆盖 -99°~+99°，范围覆盖 -99°/-99°~+99°/+99°，极简日期行还含月/日。
+_TEMP_W_TPL = "-88°"
+_RANGE_W_TPL = "-88°/-88°"
+_M3_DATE_W_TPL = "88月88日 · -88°/-88°"
+# 岁序迁流：整行右对齐、按最宽数字模板钉宽，温度/日期位数变化时卡片宽度不跳。
+_ALMANAC_DATE_W_TPL = "88月88日 星期四 · 农历 冬月十六"
+_ALMANAC_WX_W_TPL = "当前 -88°C · 最高 -88°C 最低 -88°C"
+
+
 def _fit_time_width(font):
     """时间数字间距微调：以 88:88 为宽度标准，温和收紧过松的字距。
 
@@ -380,21 +407,18 @@ def _fit_time_width(font):
     部分字体（老计算器/霓虹管）字形本身字距偏松，这里做小幅负字距收紧；
     幅度限制在 -3px 以内，避免 Audiowide 这类 0 比 8 宽很多的字体挤成一团。
 
-    返回 (最终字体, 用于占位的 88:88 宽度)。
+    返回调整字距后的字体。
     """
     try:
         fm = QFontMetricsF(font)
-        w88 = fm.width("88:88")
         per_char = fm.width("8")
         # 目标：5 个字符的总字距收紧约 8px（每字符间隔约 -2px），封顶 -3px。
         tighten = -min(3.0, max(0.0, (per_char - 8.0) * 0.08))
         if tighten < -0.2:
             font.setLetterSpacing(QFont.AbsoluteSpacing, tighten)
-            fm = QFontMetricsF(font)
-            w88 = fm.width("88:88")
-        return font, w88
+        return font
     except Exception:
-        return font, float(max(16, font.pixelSize())) * 2.6
+        return font
 
 
 def time_ink_bias(font):
@@ -1611,29 +1635,66 @@ class WeatherOverlay(QWidget):
         except Exception:
             return 0
 
-    def _alert_time_indent_target(self):
-        """当前时间数字左缘相对卡片内容区左边缘的位置（预警应对齐到这里）。"""
+    def _almanac_weather_left_indent(self):
+        """岁序迁流：上方日期/天气行可见文字的最左缘（相对内容区左缘）。
+
+        三行统一右对齐锚卡片右缘，日期行「图标+日期·星期·农历」与天气行
+        「城市 当前·最高·最低」的可见左缘取决于实际文本宽度。预警胶囊/详情
+        与七日天气要对齐到这里（用户 2026-12-24 定稿），而非贴内容区左缘。
+        两行都按最宽数字模板钉宽，此处取当前文本实测左缘，随城市/位数变化
+        由 _tick 的缩进检测触发重排。
+        """
+        try:
+            cw = self.almanac_panel.width()
+            # 三行统一预留了右侧描边余量，文字可见右缘 = cw - pad
+            right = cw - getattr(self, "_almanac_right_pad", 0)
+            fm_d = QFontMetricsF(self.g_date.font())
+            fm_w = QFontMetricsF(self.g_wx.font())
+            gd_sp = self.g_date_row.layout().spacing()
+            # 日期行整体最左缘 = 图标左缘（图标在日期左侧、与日期间隔 gd_sp）
+            date_left = right - (self.g_icon.width() + max(0, gd_sp) +
+                                 fm_d.width(self.g_date.text()))
+            wx_left = right - fm_w.width(self.g_wx.text())
+            return max(0, int(round(min(date_left, wx_left))))
+        except Exception:
+            return 0
+
+    def _alert_time_indent_target(self, label=None, label_x=None):
+        """预警/七日区左缘相对卡片内容区左边缘的目标位置（应对齐到这里）。
+
+        label / label_x 由 _align_alert_to_time 传入以复用同一口径；
+        _tick 无参调用时用当前风格的时间 label 与默认位移。
+        """
+        if self._style_key() == "almanac":
+            return self._almanac_weather_left_indent()
         if self._style_key() == "minimal":
             return self._time_left_bearing(self.m3_time)
         show_weather = bool((self.cfg or {}).get("show_weather", True))
         tx = 0 if show_weather else max(0, self.left.width() - self.lbl_time.width())
-        return tx + self._time_left_bearing(self.lbl_time)
+        if label is None:
+            label = self.lbl_time
+        if label_x is None:
+            label_x = tx
+        left = max(0, int(label_x) + self._time_left_bearing(label))
+        return left
 
     def _align_alert_to_time(self, label, label_x=0):
-        """把预警区与七日区左边缘对齐上方时间数字的可见左缘。
+        """把预警区与七日区左边缘对齐上方内容的可见左缘。
 
         label_x 是时间 label 相对卡片内容区左边缘的 x（天气隐藏时经典风格
         会把时间右移）。只改左内边距：预警正文在基准宽度内换行，七日行的
         中间 stretch 吸收收窄的宽度，最右温度列仍贴卡片右缘，卡片宽度不变。
+        岁序迁流三行右对齐，预警/七日区对齐上方天气行可见文字最左缘
+        （见 _almanac_weather_left_indent）。
         """
         try:
             lay = self.alert_box.layout()
             cm = lay.contentsMargins()
-            left = max(0, int(label_x) + self._time_left_bearing(label))
+            left = self._alert_time_indent_target(label, label_x)
             self._alert_time_bearing = left
             if cm.left() != left:
                 lay.setContentsMargins(left, cm.top(), cm.right(), cm.bottom())
-            # 七日天气同样跟时间墨迹左对齐：用户 0.2.99 反馈极简大卡里
+            # 七日天气同样跟时间墨迹/预警左对齐：用户 0.2.99 反馈极简大卡里
             # 「今天/明天」比胶囊更靠左。与预警共用同一个缩进值，换字体、
             # 整点首位数字变化后一起重排，无需逐款手调。
             wlay = self.week.layout()
@@ -1645,13 +1706,22 @@ class WeatherOverlay(QWidget):
             _write_exception("_align_alert_to_time")
 
     @staticmethod
-    def _white(w, size, weight=400, pad_top=0, pad_bottom=0):
+    def _white(w, size, weight=400, pad_top=0, pad_bottom=0, pad_right=0):
         """统一白色文字 + 黑色柔光描边（Qt 不支持 text-shadow，
         必须用 QGraphicsDropShadowEffect，否则整条样式失效变黑字）。
-        pad_top/pad_bottom 用于时间字体的上下位置微调（按字体单独记忆）。"""
+        pad_top/pad_bottom 用于时间字体的上下位置微调（按字体单独记忆）；
+        pad_right 给右对齐文字留出描边余量——QGraphicsDropShadowEffect
+        会把绘制裁到 label 自身矩形，文字贴右缘时末位数字右侧会被平切。
+        注意：必须用 setContentsMargins 留右余量，不能用 QSS padding-right！
+        Qt 的 QSS padding-right 配合 AlignRight 会把整串右对齐文字异常左移
+        约 20px 并裁掉左侧首位数字（实测 padding-right=4 → 右缘退 21px、
+        左端裁 7px），导致时间相对下方日期/天气行缩进、三行不对齐；
+        setContentsMargins(0,0,pad,0) 只让文字右缘内收 pad、不裁字、三行齐平。"""
         style = ("color:#ffffff; background:transparent; font-size:%dpx;"
                  "padding-top:%dpx; padding-bottom:%dpx;"
                  % (size, pad_top, pad_bottom))
+        if pad_right:
+            w.setContentsMargins(0, 0, pad_right, 0)
         # 字重只通过 QFont 设置：QSS 的 font-weight 数字在 Qt 里基本被忽略，
         # 而 QFont.setWeight 收到的必须是 0~99，非法值（如 500→116）会让字体
         # 引擎进入异常状态。先设 QFont 再设不含 font-weight 的 QSS，字号一致。
@@ -1859,6 +1929,63 @@ class WeatherOverlay(QWidget):
         self.stack.addWidget(self.min_panel)
         self.min_panel.hide()
 
+        # 岁序迁流（almanac）：参考桌面大字卡片——
+        #   大号粗体时间（右对齐）/ 天气图标+日期·星期·农历 / 城市+当前+最高最低，
+        #   三行统一右对齐锚卡片右缘；下方预警胶囊与详情仍左对齐。
+        # 用户 2026-12-24 定稿：天气状态图标在上排日期左边，红框内两行靠右对齐。
+        # 独立面板，不复用 classic/minimal 的 label，避免 reparent 打乱已验证布局。
+        # 大/小图共用 MINI_SMALL_SCALE 等比缩放，时间沿用统一墨迹中心补偿。
+        self.almanac_panel = QWidget()
+        self.almanac_panel.setAttribute(Qt.WA_TranslucentBackground, True)
+        gp = QVBoxLayout(self.almanac_panel)
+        gp.setContentsMargins(0, 0, 0, 0)
+        gp.setSpacing(0)
+        gp.setAlignment(Qt.AlignRight)
+        self.g_time = QLabel("--:--")
+        self.g_time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        # 时间绝对定位在 holder 内：上下位置偏移与墨迹补偿只动时间本身，
+        # 日期/天气行不受影响（与 classic/minimal 一致）。
+        self.g_time_holder = QWidget()
+        self.g_time_holder.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.g_time.setParent(self.g_time_holder)
+        # 时间→日期行的独立呼吸间距（参考浮光掠影 13px 时间/日期间距），
+        # 与「日期行↔天气行」的紧凑间距分开控制，互不影响。
+        self.g_time_spacer = QWidget()
+        self.g_time_spacer.setAttribute(Qt.WA_TranslucentBackground, True)
+        # 上排：天气图标 + 日期·星期·农历，右对齐（图标贴日期左侧）。
+        self.g_date_row = QWidget()
+        self.g_date_row.setAttribute(Qt.WA_TranslucentBackground, True)
+        gd = QHBoxLayout(self.g_date_row)
+        gd.setContentsMargins(0, 0, 0, 0)
+        gd.setSpacing(6)
+        gd.setAlignment(Qt.AlignRight)
+        self.g_icon = WeatherIcon("cloud", 22)
+        self.g_date = QLabel("")
+        self.g_date.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.g_date.setAttribute(Qt.WA_TranslucentBackground, True)
+        gd.addWidget(self.g_icon, 0, Qt.AlignVCenter)
+        gd.addWidget(self.g_date, 0, Qt.AlignVCenter)
+        # 下排：城市 + 当前/最高/最低温度，右对齐。
+        self.g_wx_row = QWidget()
+        self.g_wx_row.setAttribute(Qt.WA_TranslucentBackground, True)
+        gw = QHBoxLayout(self.g_wx_row)
+        gw.setContentsMargins(0, 0, 0, 0)
+        gw.setSpacing(0)
+        gw.setAlignment(Qt.AlignRight)
+        self.g_wx = QLabel("当前 --°C")
+        self.g_wx.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.g_wx.setAttribute(Qt.WA_TranslucentBackground, True)
+        gw.addWidget(self.g_wx, 0, Qt.AlignVCenter)
+        gp.addWidget(self.g_time_holder, 0, Qt.AlignRight)
+        gp.addWidget(self.g_time_spacer, 0, Qt.AlignRight)
+        gp.addWidget(self.g_date_row, 0, Qt.AlignRight)
+        gp.addWidget(self.g_wx_row, 0, Qt.AlignRight)
+        for w in (self.g_date_row, self.g_wx_row, self.g_icon, self.g_wx):
+            w.setCursor(QCursor(Qt.PointingHandCursor))
+            w.mouseReleaseEvent = lambda e: self._weather_clicked()
+        self.stack.addWidget(self.almanac_panel)
+        self.almanac_panel.hide()
+
         # 气象预警常驻区：大卡/小卡只要有预警，就直接在时间/天气行下方
         # 完整显示「类型·级别 + 详情正文」（正文自动换行），无需点击展开。
         # 宽度按卡片内容宽度自适应，保证预警信息不被裁切。
@@ -1910,6 +2037,7 @@ class WeatherOverlay(QWidget):
             _lunar, _ = _lunar_info(_now)
             self.lbl_lunar.setText("农历" + _lunar if _lunar else "")
             self._sync_alt_panels()
+            self._sync_almanac_panels()
             self._apply_geometry()
         except Exception:
             _write_exception("_build.first_frame_geometry")
@@ -1921,7 +2049,17 @@ class WeatherOverlay(QWidget):
         try:
             p = os.path.expanduser("~/.local/state/lithescape/weather.json")
             with open(p, "r", encoding="utf-8") as f:
-                return json.load(f)
+                cfg = json.load(f)
+            # 0.3.1：第三种风格内部 key 由 glance 改为 almanac，旧配置与
+            # styles 快照一并迁移，避免设置页/浮层读到旧 key 回退经典。
+            if isinstance(cfg, dict):
+                if cfg.get("style") == "glance":
+                    cfg["style"] = "almanac"
+                styles = cfg.get("styles")
+                if isinstance(styles, dict) and "glance" in styles:
+                    snap = styles.pop("glance")
+                    styles.setdefault("almanac", snap)
+            return cfg
         except Exception:
             return None
 
@@ -2010,19 +2148,25 @@ class WeatherOverlay(QWidget):
         self.cfg = cfg
         self._apply_geometry()
 
-    # 两种卡片风格。classic 沿用 0.2.77 原布局（零回归）；minimal 用独立
+    # 三种卡片风格。classic 沿用 0.2.77 原布局（零回归）；minimal 用独立
     # 面板按示意图排版，不复用 classic 的 label，避免 reparent 打乱已验证
-    # 的经典布局。两种风格统一无底色（透明浮字）。
+    # 的经典布局；almanac（岁序迁流）按时间/日期/温度统一右对齐、预警左对齐排版。
+    # 三种风格统一无底色（透明浮字）。
     # 温度焦点（temp）已按用户要求移除，旧配置会回退 classic。
     _STYLE_METRICS = {
         "classic": dict(time=1.0, temp=1.0, icon=1.0, lunar=True, range=True,
                         panel="top"),
         "minimal": dict(time=0.68, temp=0.82, icon=0.82, lunar=False, range=False,
                         panel="min_panel"),
+        "almanac": dict(time=1.0, temp=1.0, icon=1.0, lunar=True, range=True,
+                       panel="almanac_panel"),
     }
 
     def _style_key(self):
         key = (self.cfg or {}).get("style", "classic") or "classic"
+        # 兼容旧配置文件里残留的 glance key（外部回显路径未经过磁盘直读时）。
+        if key == "glance":
+            key = "almanac"
         return key if key in self._STYLE_METRICS else "classic"
 
     def _style_metrics(self):
@@ -2037,7 +2181,7 @@ class WeatherOverlay(QWidget):
         key = self._style_key()
         if getattr(self, "_staged_style", None) != key:
             self.top.setStyleSheet("")
-            for name in ("top", "min_panel"):
+            for name in ("top", "min_panel", "almanac_panel"):
                 w = getattr(self, name, None)
                 if w is not None:
                     w.setVisible(name == met["panel"])
@@ -2104,6 +2248,29 @@ class WeatherOverlay(QWidget):
         self.m3_temp.setText(self.lbl_temp.text() or "--°")
         self.m3_date.setText(("%s · %s" % (dtxt, rng)) if rng else dtxt)
 
+    def _sync_almanac_panels(self):
+        """把时间与天气数据同步到岁序迁流面板（时间右对齐，其余左对齐）。"""
+        now = datetime.now()
+        self.g_time.setText(self.lbl_time.text() or "--:--")
+        wk = "星期" + "一二三四五六日"[now.weekday()]
+        lunar, _ = _lunar_info(now)
+        d = "%d月%d日 %s" % (now.month, now.day, wk)
+        if lunar:
+            d += " · 农历 " + lunar
+        self.g_date.setText(d)
+        snap = self.snap or {}
+        city = snap.get("city", "") or (self.cfg or {}).get("city", "")
+        days = snap.get("days") or []
+        temp = snap.get("temp")
+        cur = ("%d°C" % round(float(temp))) if temp is not None else "--°C"
+        if days:
+            hi = round(float(days[0].get("max", 0) or 0))
+            lo = round(float(days[0].get("min", 0) or 0))
+            wx = "%s 当前 %s · 最高 %d°C 最低 %d°C" % (city, cur, hi, lo)
+        else:
+            wx = "%s 当前 %s" % (city, cur)
+        self.g_wx.setText(wx.strip())
+
     def _alt_time_font(self, label, px, scale=100):
         """极致简约时间字体：以 88:88 为宽度标准统一各字体的视觉宽度。
 
@@ -2164,9 +2331,8 @@ class WeatherOverlay(QWidget):
         date_px = px(21)
         base_sep_h = px(68)
         icon_sz = px(38)
-        base_top_h = px(116)
         # 0.2.93 收紧面板：panel 高度不再被时间字体行框撑开。旧写法
-        # `max(base_top_h, time_px+40)` 让 default 92px 字把 panel 撑到 132px，
+        # `max(116, time_px+40)` 让 default 92px 字把 panel 撑到 132px，
         # 但天气块只有 82px、垂直居中后底部空 25px——正是用户实测「居中对齐」
         # 与「日期紧贴胶囊」冲突的根源。改为按「天气块实际高度」与「数字墨迹
         # 高度」二者取大：两者都围绕 panel 中心对齐，日期自然贴近预警区。
@@ -2174,6 +2340,10 @@ class WeatherOverlay(QWidget):
         # 补偿落在 panel 中心，所以收紧 panel 不裁字（墨迹高度远小于行框）。
         self._white(self.m3_temp, temp_px, 300)
         self._white(self.m3_date, date_px)
+        # 温度/日期行按最宽数字模板钉宽：数值或位数变化时，m3_right 宽度、
+        # 卡片宽度与竖线位置都不动，数字不再左右跳动（文本左对齐、左缘固定）。
+        self.m3_temp.setFixedWidth(_fixed_digit_width(self.m3_temp.font(), _TEMP_W_TPL))
+        self.m3_date.setFixedWidth(_fixed_digit_width(self.m3_date.font(), _M3_DATE_W_TPL))
         self.m3_icon.set_size(icon_sz)
         # 天气块右列实际高度（图标温度行 + 日期行），是 panel 的高度基准之一。
         weather_h = int(math.ceil(self.m3_right.sizeHint().height()))
@@ -2270,6 +2440,169 @@ class WeatherOverlay(QWidget):
         # 时间可正负移动且不被布局 clamp；竖线/天气块位置完全不受影响。
         self.m3_time.setGeometry(0, ink_y + offset, tw, th)
 
+    def _almanac_time_font(self, label, base_px, scale=100, pad_right=0):
+        """岁序迁流时间字体：按 88:88 归一各字体视觉宽度，粗体贴合参考图。
+
+        返回刚构造的 QFont 供度量使用——Qt 在 setStyleSheet 后会缓存字体，
+        label.font().pixelSize() 在大小卡切换时可能停在旧字号（实测踩坑），
+        直接拿它算 tw/th/墨迹补偿会导致小卡时间被裁或偏移。
+        """
+        cfg = self.cfg or {}
+        key = cfg.get("time_font", "") or "default"
+        meta = time_font_meta(key)
+        f = QFont(meta.family)
+        f.setPixelSize(base_px)
+        f.setWeight(_qt_weight(700))
+        try:
+            w88 = QFontMetricsF(f).width("88:88")
+            target = base_px * (230.0 / 80.0)
+            ratio = target / w88 if w88 > 1 else 1.0
+            final = max(16, int(round(base_px * scale / 100.0 * ratio)))
+        except Exception:
+            _write_exception("_almanac_time_font: %s" % key)
+            final = max(16, int(round(base_px * scale / 100.0)))
+        f.setPixelSize(final)
+        label.setFont(f)
+        self._white(label, final, 700, pad_right=pad_right)
+        return f
+
+    def _almanac_text_width_key(self, k=None, fm_t=None):
+        """岁序迁流三行文字可见宽度的最大值，供几何与 _tick 变化检测共用。
+
+        跨天换星期/农历、城市切换、小时位数变化都会改变预警/七日区应对齐的
+        左缘，因此两处必须共用同一测量口径：时间按当前字体/字号，日期行按
+        「图标 + px(6) + 日期文本」，天气行按文本。传入 k/fm_t 可复用几何
+        计算已得的值，避免重复构造 QFont。
+        """
+        if k is None:
+            k = self.MINI_SMALL_SCALE if self.size_mode == "small" else 1.0
+        if fm_t is None:
+            meta = time_font_meta((self.cfg or {}).get("time_font", "") or "default")
+            ft = QFont(meta.family)
+            # setStyleSheet 后 label.font() 的字号缓存可能陈旧，用已记录的字号。
+            ft.setPixelSize(max(16, getattr(self, "_g_time_px", 80)))
+            ft.setWeight(_qt_weight(700))
+            fm_t = QFontMetricsF(ft)
+        gap_icon = max(1, int(round(6 * k)))
+        return int(round(max(
+            fm_t.width(self.g_time.text()),
+            self.g_icon.width() + gap_icon +
+            QFontMetricsF(self.g_date.font()).width(self.g_date.text()),
+            QFontMetricsF(self.g_wx.font()).width(self.g_wx.text()))))
+
+    def _apply_almanac_geometry(self, small):
+        """岁序迁流：大粗体时间 / 图标+日期·星期·农历 / 城市+当前+高低温（统一右对齐）。
+
+        小图 = 大图 × MINI_SMALL_SCALE 等比缩放；时间沿用统一墨迹中心补偿
+        time_ink_bias()，新字体注册到 TIME_FONTS 即自动适用；日期与天气整行
+        按最宽数字模板钉宽，温度/日期位数变化时卡片与相邻元素不再跳动。
+        预警胶囊与详情仍左对齐。
+        """
+        cfg = self.cfg or {}
+        self._sync_almanac_panels()
+        k = self.MINI_SMALL_SCALE if small else 1.0
+
+        def px(v):
+            return max(1, int(round(v * k)))
+
+        # 右对齐三行统一预留描边余量：_white 挂的 QGraphicsDropShadowEffect
+        # 会把绘制裁到 label 自身矩形，文字贴右缘时末位数字右侧会被平切
+        # （用户 2026-12-24 反馈「最后一位 1 被右边裁掉」）。给三行都加
+        # 同样的 setContentsMargins 右余量 + 钉宽，使文字可见右缘仍严格齐平、不裁字。
+        pad = px(6)
+        self._almanac_right_pad = pad
+        m = (px(11), px(10), px(13), px(10))
+        self.stack.setContentsMargins(*m)
+        # 时间字号按 88:88 归一（各字体视觉宽度一致），用户倍率叠加其上；
+        # 岁序迁流用粗体贴合参考图的大字重数字。
+        base_time_px = px(80)
+        key = cfg.get("time_font", "") or "default"
+        scale, offset = _time_style(cfg, key)
+        f_time = self._almanac_time_font(self.g_time, base_time_px, scale, pad_right=pad)
+        time_px = f_time.pixelSize()
+        self._g_time_px = time_px
+        self._time_offset = offset
+        date_px = px(19)
+        wx_px = px(19)
+        icon_sz = px(22)
+        self._white(self.g_date, date_px, pad_right=pad)
+        self._white(self.g_wx, wx_px, 500, pad_right=pad)
+        self.g_icon.set_size(icon_sz)
+        # 按最宽数字模板钉宽：数值/位数变化时卡片宽度恒定、不跳动；
+        # 额外 +pad 抵消 setContentsMargins 右余量，保持文字可见宽度与右缘不变。
+        self.g_date.setFixedWidth(_fixed_digit_width(
+            self.g_date.font(), _ALMANAC_DATE_W_TPL) + pad)
+        city = (self.snap or {}).get("city", "") or cfg.get("city", "")
+        wx_tpl = (city + " " if city else "") + _ALMANAC_WX_W_TPL
+        self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)
+        date_h = max(icon_sz + px(4), px(24),
+                     int(math.ceil(QFontMetricsF(self.g_date.font()).height())))
+        wx_h = max(px(24), int(math.ceil(QFontMetricsF(self.g_wx.font()).height())))
+        self.g_date_row.setFixedHeight(date_h)
+        self.g_date.setFixedHeight(date_h)
+        self.g_wx.setFixedHeight(wx_h)
+        self.g_wx_row.setFixedHeight(wx_h)
+        fm_t = QFontMetricsF(f_time)
+        tw = max(1, int(round(max(fm_t.width("88:88"),
+                                  fm_t.width(self.g_time.text()) + px(6))))) + pad
+        # 竖排三行：时间占位高度按「数字墨迹高度 + 少量呼吸」定，不用完整
+        # 字体行框（如 default 80px 行框 117px、墨迹仅 59px，行框会向下
+        # 多顶出 ~29px 空白，加上行间距后时间→日期视觉间距过大，实测踩坑）。
+        # 时间 label 绝对定位且透明、不裁剪，墨迹中心经 ink_bias 补偿后仍
+        # 落在 holder 中心，行框上下溢出不影响相邻行、不裁字。
+        cap_h = fm_t.capHeight()
+        if cap_h <= 1:
+            cap_h = fm_t.ascent() * 0.72
+        th = max(1, int(math.ceil(cap_h)) + px(10))
+        self._g_text_w = self._almanac_text_width_key(k, fm_t)
+        self.g_time_holder.setFixedSize(tw, th)
+        self.g_time.setFixedWidth(tw)
+        # 日期行↔天气行保持紧凑（2px）；时间→日期行用独立 spacer 撑开，
+        # 呼吸对齐浮光掠影（时间/日期间距 13px），用户 2026-12-24 定稿。
+        gap = px(2)
+        time_gap = px(13)
+        self.g_time_spacer.setFixedHeight(time_gap)
+        gp = self.almanac_panel.layout()
+        gp.setSpacing(gap)
+        self.g_date_row.layout().setSpacing(px(6))
+        # 高度按三行实际高度 + spacer + 各处间距显式求和：隐藏面板的 sizeHint()
+        # 会带入 QLabel 默认 480px 高度，导致卡片被撑成异常高（实测踩坑）。
+        panel_h = th + gap + time_gap + gap + date_h + gap + wx_h
+        self.almanac_panel.setFixedHeight(panel_h)
+        # 时间、日期行（图标+日期）、温度行统一右对齐锚卡片右缘；卡片宽度
+        # 取所有行最大值（并留足七日行/预警空间），覆盖各右对齐行的左缘。
+        content_w = max(tw,
+                        icon_sz + px(6) + self.g_date.width(),
+                        self.g_wx.width(),
+                        int(round(360 * k)))
+        content_w = max(1, int(math.ceil(content_w)))
+        self.almanac_panel.setFixedWidth(content_w)
+        gp.activate()
+        # 时间墨迹中心补偿：把偏差反向补到 label 的 y，所有字体（含新增的）
+        # 数字墨迹中心都落在 holder 中心；用户位置偏移最后叠加。
+        self._g_ink_bias = time_ink_bias(f_time)
+        ink_y = int(round(-self._g_ink_bias))
+        self.g_time.setGeometry(0, ink_y + offset, tw, th)
+        # 预警常驻区：上方三行右对齐，预警胶囊/正文与七日天气左缘对齐上方天气行
+        # 可见左缘（_align_alert_to_time → _almanac_weather_left_indent），不贴卡片左缘。
+        # 天气行到预警胶囊留出明显呼吸（ALERT_GAP+4），与参考图一致。
+        self.alert_box.layout().setContentsMargins(0, max(0, self.ALERT_GAP + 4), 0, 0)
+        self._align_alert_to_time(self.g_time, 0)
+        show_alerts = bool(cfg.get("show_alerts", True))
+        alert_h = self._alert_box_height(max(1, content_w)) if show_alerts else 0
+        if show_alerts and getattr(self, "_alerts", None):
+            self.alert_box.setFixedHeight(alert_h)
+        h = m[1] + panel_h + alert_h + m[3]
+        if self.expanded and not small:
+            h += self.row_h * len(getattr(self, "_rows", [])) + 6
+        w = m[0] + content_w + m[2]
+        self.setFixedSize(w, h)
+        scr = QApplication.desktop().availableGeometry(self)
+        m_top, m_bottom, m_right = screen_margins(small)
+        x = scr.right() - w - m_right
+        y = scr.bottom() - h - m_bottom if self.position == "bottom-right" else scr.top() + m_top
+        self.move(x, y)
+
     def _reassert_below(self):
         """show() 后重发 EWMH BELOW：KWin 重新 map 会丢置底状态。"""
         self._set_below(True)
@@ -2315,7 +2648,7 @@ class WeatherOverlay(QWidget):
             except Exception:
                 pass
             f.setPixelSize(max(16, int(round(base_ref * scale / 100.0 * ratio))))
-            f, _ = _fit_time_width(f)
+            f = _fit_time_width(f)
             self.lbl_time.setFont(f)
             # Qt 在 setStyleSheet 后会缓存字体：label.font().pixelSize() 一直是
             # 首次设进去的值（实测三档字号下始终返回 51px），不能拿它算框高。
@@ -2356,6 +2689,9 @@ class WeatherOverlay(QWidget):
         if self._style_key() == "minimal":
             self._apply_alt_geometry(small)
             return
+        if self._style_key() == "almanac":
+            self._apply_almanac_geometry(small)
+            return
         # 经典风格继续按「显示日期 / 显示天气」更新左右弹簧。
         show_weather = bool((self.cfg or {}).get("show_weather", True))
         show_date = bool((self.cfg or {}).get("show_date", True))
@@ -2373,6 +2709,10 @@ class WeatherOverlay(QWidget):
         self._white(self.lbl_temp, fpx(34) if met["temp"] == 1.0
                     else int(round(fpx(34) * met["temp"])), 300)
         self._white(self.lbl_range, fpx(14))
+        # 温度/范围按最宽数字模板钉宽：数值或位数变化时右列宽度、
+        # 卡片宽度与竖线位置都不动，数字不再左右跳动（文本左对齐、左缘固定）。
+        self.lbl_temp.setFixedWidth(_fixed_digit_width(self.lbl_temp.font(), _TEMP_W_TPL))
+        self.lbl_range.setFixedWidth(_fixed_digit_width(self.lbl_range.font(), _RANGE_W_TPL))
         # 日期/农历首字的字形左留白比大号时间数字小，视觉上会比时间靠左；
         # 缩进 6px 让三者墨迹左边缘对齐（时间数字"1"底部横画在 x≈24）。
         self.lbl_date.setIndent(6)
@@ -2473,7 +2813,7 @@ class WeatherOverlay(QWidget):
         self.right.layout().setSpacing(0)
         # 大卡图标水平方向略微左移，让它对齐温度墨迹左缘。
         self.right.layout().setAlignment(self.icon_cell, Qt.AlignLeft)
-        base_w, base_h = (self.small_w, self.small_h) if small else (self.big_w, self.big_h)
+        base_w, _ = (self.small_w, self.small_h) if small else (self.big_w, self.big_h)
         # 高度 = 上边距 + 实际内容高度 + 下边距。隐藏内容后卡片会收紧，
         # 但上/右距离仍由下面的固定 margin 保证；放大字号时同样自动撑高。
         # 宽度兜底：时间占位已按 0~9 最宽数字定宽，极端字号（如 120% 宽体字）
@@ -2562,8 +2902,9 @@ class WeatherOverlay(QWidget):
             now.month, now.day, "周" + "一二三四五六日"[now.weekday()]))
         lunar, _ = _lunar_info(now)
         self.lbl_lunar.setText("农历" + lunar if lunar else "")
-        # 两种新风格用独立面板，需同步时间与日期文本。
+        # 三种风格用独立面板，需同步时间与日期文本。
         self._sync_alt_panels()
+        self._sync_almanac_panels()
         # 极致简约：时间占位按当前文本宽度贴竖线，分钟变化时字宽可能不同
         # （如 11:11→10:08），仅当宽度确实变化才重算，避免无谓闪烁。
         if self._style_key() == "minimal" and self.isVisible():
@@ -2571,6 +2912,16 @@ class WeatherOverlay(QWidget):
                 w_need = int(round(QFontMetricsF(self.m3_time.font()).width(
                     self.m3_time.text())))
                 if w_need != getattr(self, "_m3_time_w", None):
+                    self._apply_geometry()
+            except Exception:
+                pass
+        # 岁序迁流：日期行随跨天变化（星期/农历），按当前文本宽度变化时重算，
+        # 与极致简约同理，避免每分钟无谓重排。
+        if self._style_key() == "almanac" and self.isVisible():
+            try:
+                w_need = self._almanac_text_width_key()
+                if w_need != getattr(self, "_g_text_w", None):
+                    self._g_text_w = w_need
                     self._apply_geometry()
             except Exception:
                 pass
@@ -2729,6 +3080,8 @@ class WeatherOverlay(QWidget):
         # 新风格面板的天气行同步（图标/天气描述/温度/温度范围）。
         self.m3_icon.set_kind(self._wx_kind(top_code, top_desc))
         self._sync_alt_panels()
+        self.g_icon.set_kind(self._wx_kind(top_code, top_desc))
+        self._sync_almanac_panels()
         # 七天数据没变就别重建行。切大小卡/位置都要走 reload_cfg → _load_weather，
         # 反复 deleteLater + 新建 7 行是切换卡顿的来源之一。
         # 大小卡切换要重建行：窄卡只显示早/晚两段、宽卡早午晚三段，
@@ -2793,7 +3146,8 @@ class WeatherOverlay(QWidget):
         # 此前仅 expanded 才重算几何 → 未展开时天气晚到会一直沿用窄卡片，
         # 日期文字溢出卡片右缘。只要右侧文本相对上次真的变了就重排；每 10 分钟
         # 刷新但数据未变时文本相同，跳过以免无谓 move 窗口。
-        geo_key = (self.m3_date.text(), self.lbl_temp.text())
+        geo_key = (self.m3_date.text(), self.lbl_temp.text(),
+                   self.g_date.text(), self.g_wx.text())
         # 预警出现/消失也要重排：大图要加/收预警行高度，小图要贴/收角标；
         # 天气文本没变时单靠 geo_key 会漏掉这一步。
         alert_key = tuple(
@@ -2874,8 +3228,11 @@ class WeatherOverlay(QWidget):
             # 预警正文统一白色 + 柔光描边（与天气文字一致），不用级别色，
             # 深色/浅色壁纸上都清晰，字号随大小卡缩放。
             WeatherOverlay._white(detail, 11 if small else 13)
-            box.addWidget(head, 0, Qt.AlignLeft)
-            box.addWidget(detail, 0, Qt.AlignLeft)
+            # 所有风格（含岁序迁流）的预警胶囊与正文统一左对齐。
+            a_align = Qt.AlignLeft
+            detail.setAlignment(a_align)
+            box.addWidget(head, 0, a_align)
+            box.addWidget(detail, 0, a_align)
             self.alert_box.layout().addWidget(row)
             row.show()
             self._alert_rows.append(row)
@@ -3201,7 +3558,7 @@ class CheckIcon(QWidget):
 
 # 0.2.99「关于」板块：版本号单一来源为 Cargo.toml；这里是 HTTP 不可用时的兜底，
 # gallery.rs 有断言锁定该常量与 Cargo.toml 版本一致，避免升版本漏改。
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 
 
 class SettingsAbout(QWidget):
@@ -4946,8 +5303,9 @@ class Gallery(QWidget):
         self.set_show_alerts = SettingsToggle(
             "预警信息", "天气卡片显示气象灾害预警", wx.get("show_alerts", True), c)
         self.set_show_alerts.toggled.connect(self._on_show_alerts_toggle)
-        # 卡片风格：两种不同设计风格，切换后 7 项设置各自独立保存。
-        style_opts = [("classic", "浮光掠影"), ("minimal", "极致简约")]
+        # 卡片风格：三种不同设计风格，切换后 7 项设置各自独立保存。
+        style_opts = [("classic", "浮光掠影"), ("minimal", "极致简约"),
+                      ("almanac", "岁序迁流")]
         cur_style = wx.get("style", "classic") or "classic"
         if cur_style not in {k for k, _ in style_opts}:
             cur_style = "classic"
@@ -5286,7 +5644,7 @@ class Gallery(QWidget):
             style = self.set_style.combo.currentData() or style
         except Exception:
             pass
-        if style == "minimal":
+        if style in ("minimal", "almanac"):
             self.set_show_date.setVisible(False)
             self.set_show_weather.setVisible(False)
 
@@ -5329,7 +5687,8 @@ class Gallery(QWidget):
             except Exception:
                 _write_exception("reload_cfg after style change")
         self.toast("已切换到「%s」" % {
-            "classic": "浮光掠影", "minimal": "极致简约"}.get(val, val))
+            "classic": "浮光掠影", "minimal": "极致简约",
+            "almanac": "岁序迁流"}.get(val, val))
 
     def _sync_style_controls(self, wx, key):
         """切换风格后把设置页各控件同步到新风格保存的值。"""
@@ -5340,7 +5699,7 @@ class Gallery(QWidget):
             finally:
                 widget.blockSignals(False)
         set_val(self.set_style, wx.get("style", "classic")
-                if wx.get("style", "classic") in ("classic", "minimal")
+                if wx.get("style", "classic") in ("classic", "minimal", "almanac")
                 else "classic")
         set_val(self.set_size, wx.get("size", "big"))
         set_val(self.set_pos, wx.get("position", "top-right"))
@@ -6507,7 +6866,7 @@ class Gallery(QWidget):
                     low = line.lower()
                     if "dock" not in low and "taskbar" not in low:
                         continue
-                    x0, y0, w0, h0 = map(int, parts[2:6])
+                    _, y0, w0, h0 = map(int, parts[2:6])
                     if w0 >= scr.width() // 2 and h0 <= 120 and y0 >= scr.height() // 2:
                         bottom = y0
                         break

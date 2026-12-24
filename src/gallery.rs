@@ -1832,7 +1832,7 @@ mod tests {
         assert!(cfg.contains("pub style: String"));
         assert!(cfg.contains("pub styles: std::collections::HashMap<String, WeatherStyleCfg>"));
         assert!(cfg.contains("WEATHER_STYLES"));
-        for key in ["classic", "minimal"] {
+        for key in ["classic", "minimal", "almanac"] {
             assert!(cfg.contains(&format!("(\"{}\",", key)));
         }
         // glass/temp 已下线，不能出现在可选风格目录里。
@@ -1854,7 +1854,7 @@ mod tests {
         // Qt：两种风格参数表 + 风格控件 + 设置面板改名 + 切换回调。
         let qt = include_str!("gallery_qt.py");
         assert!(qt.contains("_STYLE_METRICS"));
-        for key in ["classic", "minimal"] {
+        for key in ["classic", "minimal", "almanac"] {
             assert!(qt.contains(&format!("\"{}\":", key)));
         }
         assert!(!qt.contains("\"glass\""));
@@ -1976,8 +1976,6 @@ mod tests {
         assert!(qt.contains("self.m3_sep.setVisible(True)") &&
                 qt.contains("self.m3_right.setVisible(True)"),
                 "极致简约天气侧不能因开关被隐藏");
-        assert!(qt.contains("base_top_h = px(116)"),
-                "极致简约不能再按 show_weather=false 收紧高度");
         // 0.2.93：panel 高度按「天气块高度/墨迹高度」取大收紧，不再被字体行框
         // 撑开——否则天气块居中后底部空 25px，日期无法紧贴预警胶囊。
         assert!(qt.contains("weather_h = int(math.ceil(self.m3_right.sizeHint().height()))") &&
@@ -1985,10 +1983,10 @@ mod tests {
                 "极致简约 panel 须按天气块/墨迹高度收紧，兼顾居中与日期贴胶囊");
         assert!(qt.contains("th = max(1, max(time_px + px(16), line_h))"),
                 "时间 holder 须保持完整字体行框，收紧 panel 不得裁字");
-        assert!(qt.contains("if style == \"minimal\":") &&
+        assert!(qt.contains("if style in (\"minimal\", \"almanac\"):") &&
                 qt.contains("self.set_show_date.setVisible(False)") &&
                 qt.contains("self.set_show_weather.setVisible(False)"),
-                "极致简约下两个内容开关必须隐藏");
+                "极致简约/岁序迁流下两个内容开关必须隐藏");
     }
 
     #[test]
@@ -2170,7 +2168,8 @@ mod tests {
                 qt.contains("week_left = max(0, left - DAY_ROW_GUTTER)") &&
                 qt.contains("wlay.setContentsMargins(week_left, wcm.top(), wcm.right(), wcm.bottom())"),
                 "七日天气星期列必须与预警共用时间墨迹缩进，否则极简大卡里比胶囊更靠左");
-        assert!(qt.contains("def _alert_time_indent_target(self)") &&
+        assert!(qt.contains("def _alert_time_indent_target(self, label=None, label_x=None):") &&
+                qt.contains("left = self._alert_time_indent_target(label, label_x)") &&
                 qt.contains("self._alert_time_bearing = left") &&
                 qt.contains("self._alert_time_indent_target() != getattr(") &&
                 qt.contains("getattr(self, \"expanded\", False)"),
@@ -2443,11 +2442,13 @@ mod tests {
                 "构造期必须直读磁盘配置，不能等 3 秒兜底");
         assert!(qt.contains("self.lbl_time.setText(_now.strftime(\"%H:%M\"))"),
                 "首帧必须先填真实时间，不能用 --:-- 占位定宽");
-        assert!(qt.contains("self._sync_alt_panels()\n            self._apply_geometry()"),
+        assert!(qt.contains("self._sync_alt_panels()\n            self._sync_almanac_panels()\n            self._apply_geometry()"),
                 "首帧必须在填完文本后算一次几何");
         // 天气晚到会改写 m3_date（变长），未展开时也必须重算几何，
         // 否则只有日期时定宽的卡片会让日期文字溢出右缘。
-        assert!(qt.contains("geo_key = (self.m3_date.text(), self.lbl_temp.text())"),
+        assert!(qt.contains("geo_key = (self.m3_date.text(), self.lbl_temp.text(),"),
+                "天气变化必须纳入岁序迁流行文本以触发几何重算");
+        assert!(qt.contains("self.m3_date.text(), self.lbl_temp.text()"),
                 "天气变化必须能触发几何重算");
         assert!(qt.contains("geo_key != getattr(self, \"_prev_geo_key\", None)"),
                 "天气文本变化时必须重排，且数据未变时跳过避免无谓 move");
@@ -2751,5 +2752,137 @@ mod tests {
             worker.join().unwrap();
             assert!(resp.starts_with("HTTP/1.1 404"), "{} 应返回 404: {}", req_path, resp);
         }
+    }
+
+    #[test]
+    fn weather_temp_labels_have_fixed_digit_width() {
+        let qt = include_str!("gallery_qt.py");
+        // 顶部温度/范围按最宽数字模板钉宽，数值或位数变化时卡片与相邻元素不跳动。
+        assert!(qt.contains("def _fixed_digit_width(font, template):"),
+                "须有按最宽数字模板测固定宽度的公共函数");
+        assert!(qt.contains("digit = max(fm.width(str(d)) for d in range(10))"),
+                "固定宽度须取 0~9 最宽数字，避免 0 比 8 宽的字体被裁");
+        assert!(qt.contains("_TEMP_W_TPL = \"-88°\"") &&
+                qt.contains("_RANGE_W_TPL = \"-88°/-88°\"") &&
+                qt.contains("_M3_DATE_W_TPL = \"88月88日 · -88°/-88°\""),
+                "须定义覆盖负号/两位数/最高低温/日期的固定宽度模板");
+        // 两种卡片风格都要调用，缺一不可。
+        assert!(qt.contains("self.lbl_temp.setFixedWidth(_fixed_digit_width(self.lbl_temp.font(), _TEMP_W_TPL))") &&
+                qt.contains("self.lbl_range.setFixedWidth(_fixed_digit_width(self.lbl_range.font(), _RANGE_W_TPL))"),
+                "浮光掠影顶部温度与范围须钉固定宽度");
+        assert!(qt.contains("self.m3_temp.setFixedWidth(_fixed_digit_width(self.m3_temp.font(), _TEMP_W_TPL))") &&
+                qt.contains("self.m3_date.setFixedWidth(_fixed_digit_width(self.m3_date.font(), _M3_DATE_W_TPL))"),
+                "极致简约顶部温度与日期行须钉固定宽度");
+        // 岁序迁流的日期行与天气行同样按最宽数字模板钉宽，温度/位数变化不跳动。
+        assert!(qt.contains("def _apply_almanac_geometry(self, small):") &&
+                qt.contains("_ALMANAC_DATE_W_TPL") && qt.contains("_ALMANAC_WX_W_TPL"),
+                "岁序迁流须定义日期/天气整行的固定宽度模板");
+        assert!(qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(") &&
+                qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)"),
+                "岁序迁流日期行与天气行须钉固定宽度（含右描边余量）");
+    }
+
+    #[test]
+    fn almanac_style_wired_end_to_end() {
+        // 岁序迁流（almanac）：参考大字卡片，时间/日期/温度统一右对齐、预警左对齐、
+        // 大小两规格、含预警、大卡支持七日天气，墨迹补偿和固定宽度沿用公共算法。
+        let cfg = include_str!("config.rs");
+        assert!(cfg.contains("(\"almanac\", \"岁序迁流\")"),
+                "风格目录须登记岁序迁流");
+        let qt = include_str!("gallery_qt.py");
+        assert!(qt.contains("\"almanac\": dict(time=1.0, temp=1.0, icon=1.0, lunar=True, range=True,\n                       panel=\"almanac_panel\")"),
+                "_STYLE_METRICS 须登记 almanac 面板");
+        assert!(qt.contains("for name in (\"top\", \"min_panel\", \"almanac_panel\"):"),
+                "切风格须正确显隐 almanac 面板");
+        assert!(qt.contains("self.almanac_panel = QWidget()") &&
+                qt.contains("self.g_time = QLabel(\"--:--\")") &&
+                qt.contains("self.g_date = QLabel(\"\")") &&
+                qt.contains("self.g_wx = QLabel(\"当前 --°C\")") &&
+                qt.contains("self.g_icon = WeatherIcon(\"cloud\", 22)") &&
+                qt.contains("self.g_date_row = QWidget()"),
+                "岁序迁流须有独立三行面板与天气图标");
+        // 天气图标挪到上排日期左边（同一行），时间/日期行/温度行统一右对齐
+        assert!(qt.contains("gd.addWidget(self.g_icon, 0, Qt.AlignVCenter)") &&
+                qt.contains("gd.addWidget(self.g_date, 0, Qt.AlignVCenter)") &&
+                qt.contains("gw.addWidget(self.g_wx, 0, Qt.AlignVCenter)"),
+                "天气图标须与日期同行并置于日期左边，温度行不带图标");
+        assert!(qt.contains("self.g_time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)") &&
+                qt.contains("self.g_date.setAlignment(Qt.AlignRight | Qt.AlignVCenter)") &&
+                qt.contains("self.g_wx.setAlignment(Qt.AlignRight | Qt.AlignVCenter)") &&
+                qt.contains("gp.setAlignment(Qt.AlignRight)") &&
+                qt.contains("gd.setAlignment(Qt.AlignRight)") &&
+                qt.contains("gw.setAlignment(Qt.AlignRight)") &&
+                qt.contains("gp.addWidget(self.g_time_holder, 0, Qt.AlignRight)") &&
+                qt.contains("gp.addWidget(self.g_date_row, 0, Qt.AlignRight)") &&
+                qt.contains("gp.addWidget(self.g_wx_row, 0, Qt.AlignRight)"),
+                "岁序迁流时间、日期行（图标+日期）、温度行须统一右对齐锚卡片右缘");
+        // 参考图内容：日期·星期·农历 + 城市 当前/最高/最低
+        assert!(qt.contains("wk = \"星期\" + \"一二三四五六日\"[now.weekday()]") &&
+                qt.contains("d += \" · 农历 \" + lunar") &&
+                qt.contains("\"%s 当前 %s · 最高 %d°C 最低 %d°C\" % (city, cur, hi, lo)"),
+                "岁序迁流须显示星期、农历、城市、当前与最高最低温度");
+        // 大小两个规格 + 墨迹中心补偿
+        assert!(qt.contains("if self._style_key() == \"almanac\":\n            self._apply_almanac_geometry(small)") &&
+                qt.contains("k = self.MINI_SMALL_SCALE if small else 1.0") &&
+                qt.contains("self._g_ink_bias = time_ink_bias(f_time)") &&
+                qt.contains("ink_y = int(round(-self._g_ink_bias))"),
+                "岁序迁流须做大小两规格且时间走统一墨迹中心补偿");
+        // 右对齐三行统一预留描边余量：QGraphicsDropShadowEffect 裁到 label 矩形，
+        // 文字贴右缘时末位数字（如「1」）会被平切；必须用 setContentsMargins
+        // 留右余量而非 QSS padding-right（后者配合 AlignRight 会把整串数字左移
+        // 约 20px 并裁掉首位数字，导致时间相对下方两行缩进、三行不齐）。
+        // 钉宽 +pad 补偿保证三行可见右缘仍齐平、预警/七日左缘同步扣除 pad。
+        assert!(qt.contains("def _white(w, size, weight=400, pad_top=0, pad_bottom=0, pad_right=0):") &&
+                qt.contains("w.setContentsMargins(0, 0, pad_right, 0)") &&
+                !qt.contains("padding-right:%dpx;") &&
+                qt.contains("pad = px(6)") &&
+                qt.contains("self._almanac_right_pad = pad") &&
+                qt.contains("f_time = self._almanac_time_font(self.g_time, base_time_px, scale, pad_right=pad)") &&
+                qt.contains("self._white(self.g_date, date_px, pad_right=pad)") &&
+                qt.contains("self._white(self.g_wx, wx_px, 500, pad_right=pad)") &&
+                qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(\n            self.g_date.font(), _ALMANAC_DATE_W_TPL) + pad)") &&
+                qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)") &&
+                qt.contains("fm_t.width(self.g_time.text()) + px(6))))) + pad") &&
+                qt.contains("right = cw - getattr(self, \"_almanac_right_pad\", 0)"),
+                "岁序迁流右对齐三行须用 setContentsMargins 预留描边余量防末位数字被裁、且不得用 QSS padding-right 裁字，可见右缘与预警左缘同步补偿");
+        // 预警 + 七日天气：预警胶囊/详情/七日天气左缘对齐上方天气行可见左缘
+        assert!(qt.contains("def _almanac_weather_left_indent(self):") &&
+                qt.contains("if self._style_key() == \"almanac\":\n            return self._almanac_weather_left_indent()") &&
+                qt.contains("left = self._alert_time_indent_target(label, label_x)"),
+                "岁序迁流预警/七日须按上方天气行可见左缘动态缩进对齐，且对齐口径须与 _tick 检测共用");
+        assert!(qt.contains("a_align = Qt.AlignLeft"),
+                "岁序迁流预警胶囊与正文须左对齐");
+        assert!(qt.contains("self.alert_box.layout().setContentsMargins(0, max(0, self.ALERT_GAP + 4), 0, 0)") &&
+                qt.contains("alert_h = self._alert_box_height(max(1, content_w)) if show_alerts else 0") &&
+                qt.contains("if self.expanded and not small:\n            h += self.row_h * len(getattr(self, \"_rows\", [])) + 6"),
+                "岁序迁流天气行到预警胶囊须留出宽松呼吸，并计入预警常驻高度、大卡展开七日天气");
+        // 间距参考浮光掠影：时间占位按墨迹高度（不用完整行框避免空一大截），
+        // 时间→日期用独立 spacer 撑开 13px，日期↔天气行紧凑 gap=px(2)，大小卡同比缩放。
+        assert!(qt.contains("th = max(1, int(math.ceil(cap_h)) + px(10))") &&
+                qt.contains("gap = px(2)") &&
+                qt.contains("time_gap = px(13)") &&
+                qt.contains("self.g_time_spacer.setFixedHeight(time_gap)") &&
+                qt.contains("panel_h = th + gap + time_gap + gap + date_h + gap + wx_h") &&
+                qt.contains("self.g_date_row.layout().setSpacing(px(6))"),
+                "岁序迁流时间占位须按墨迹高度收紧、时间→日期与天气→预警间距须宽松、行间距与图标间距须与其它风格一致");
+        // 内容与宽度变化检测必须共用同一测量函数，避免小卡缩放系数漂移导致重复重排
+        assert!(qt.contains("def _almanac_text_width_key(self, k=None, fm_t=None):") &&
+                qt.contains("self._g_text_w = self._almanac_text_width_key(k, fm_t)") &&
+                qt.contains("w_need = self._almanac_text_width_key()"),
+                "岁序迁流几何与 _tick 宽度变化检测须共用同一口径，避免重复估算与漂移");
+        // 点击天气入口与设置页下拉
+        assert!(qt.contains("for w in (self.g_date_row, self.g_wx_row, self.g_icon, self.g_wx):") &&
+                qt.contains("w.mouseReleaseEvent = lambda e: self._weather_clicked()") &&
+                qt.contains("(\"almanac\", \"岁序迁流\")") &&
+                qt.contains("\"almanac\": \"岁序迁流\"") &&
+                qt.contains("if wx.get(\"style\", \"classic\") in (\"classic\", \"minimal\", \"almanac\")"),
+                "岁序迁流天气区须绑定点击、设置页须能选到该风格");
+        // 内部 key 由 glance 迁移到 almanac：Rust 与 Qt 两端都须兼容旧配置与快照
+        assert!(cfg.contains("if c.style == \"glance\" {\n        c.style = \"almanac\".into();") &&
+                cfg.contains("c.styles.remove(\"glance\")") &&
+                qt.contains("if cfg.get(\"style\") == \"glance\":\n                    cfg[\"style\"] = \"almanac\"") &&
+                qt.contains("styles.setdefault(\"almanac\", snap)") &&
+                qt.contains("if key == \"glance\":\n            key = \"almanac\""),
+                "旧 glance key 与独立配置快照须在 Rust/Qt 两端自动迁移到 almanac");
     }
 }

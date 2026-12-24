@@ -209,7 +209,7 @@ pub struct WeatherConfig {
     pub show_weather: bool,
     /// 是否在天气卡片显示气象灾害预警（默认开启）
     pub show_alerts: bool,
-    /// 当前卡片风格 key：classic / minimal
+    /// 当前卡片风格 key：classic / minimal / almanac
     pub style: String,
     /// 每种卡片风格独立保存的 7 项配置（size/position/show_date/show_weather/
     /// time_font/scale/offset）。城市、定位、总开关全局共享，不放这里。
@@ -249,10 +249,11 @@ impl Default for WeatherStyleCfg {
     }
 }
 
-/// 两种内置卡片风格及其显示名（Qt 下拉与 Rust 校验共用同一组 key）。
+/// 三种内置卡片风格及其显示名（Qt 下拉与 Rust 校验共用同一组 key）。
 pub const WEATHER_STYLES: &[(&str, &str)] = &[
     ("classic", "浮光掠影"),
     ("minimal", "极致简约"),
+    ("almanac", "岁序迁流"),
 ];
 
 impl WeatherConfig {
@@ -337,7 +338,15 @@ pub fn weather_path() -> PathBuf {
 
 /// 把已下线的卡片风格回退到 classic。0.2.78 早期版本曾提供 glass 风格，
 /// 老配置里残留时设置页显示经典、浮层却卡在已删除的背板风格，故读取时归一。
+/// 0.3.1 起第三种风格的内部 key 由 glance 改为 almanac，旧配置与其独立快照
+/// 一并迁移，避免已选风格和 7 项设置丢失。
 pub fn normalize_weather_style(c: &mut WeatherConfig) {
+    if c.style == "glance" {
+        c.style = "almanac".into();
+    }
+    if let Some(snap) = c.styles.remove("glance") {
+        c.styles.entry("almanac".into()).or_insert(snap);
+    }
     if !WEATHER_STYLES.iter().any(|(k, _)| *k == c.style) {
         c.style = "classic".into();
     }
@@ -746,7 +755,7 @@ mod tests {
         for removed in ["glass", "temp"] {
             assert!(WEATHER_STYLES.iter().all(|(k, _)| *k != removed));
         }
-        assert_eq!(WEATHER_STYLES.len(), 2);
+        assert_eq!(WEATHER_STYLES.len(), 3);
     }
 
     #[test]
@@ -758,10 +767,35 @@ mod tests {
             assert_eq!(c.style, "classic");
         }
         // 有效风格不受影响
-        for keep in ["classic", "minimal"] {
+        for keep in ["classic", "minimal", "almanac"] {
             c.style = keep.into();
             normalize_weather_style(&mut c);
             assert_eq!(c.style, keep);
         }
+    }
+
+    #[test]
+    fn legacy_glance_key_migrates_to_almanac_with_snapshot() {
+        let mut c = WeatherConfig::default();
+        c.style = "glance".into();
+        let mut snap = WeatherStyleCfg::default();
+        snap.size = "small".into();
+        snap.time_font = "Noto Serif CJK SC".into();
+        c.styles.insert("glance".into(), snap);
+        normalize_weather_style(&mut c);
+        assert_eq!(c.style, "almanac");
+        assert!(!c.styles.contains_key("glance"));
+        let migrated = c.styles.get("almanac").expect("旧快照须迁到 almanac");
+        assert_eq!(migrated.size, "small");
+        assert_eq!(migrated.time_font, "Noto Serif CJK SC");
+        // 若 almanac 已有快照，不覆盖
+        c.style = "glance".into();
+        let mut newer = WeatherStyleCfg::default();
+        newer.size = "big".into();
+        c.styles.insert("glance".into(), WeatherStyleCfg::default());
+        c.styles.insert("almanac".into(), newer);
+        normalize_weather_style(&mut c);
+        assert_eq!(c.styles.get("almanac").unwrap().size, "big");
+        assert!(!c.styles.contains_key("glance"));
     }
 }
