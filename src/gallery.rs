@@ -262,24 +262,62 @@ fn spawn_qt_gallery(port: u16) -> bool {
             eprintln!("[warn] Wayland 会话：画廊使用 xcb 插件，需 XWayland；面板打不开请切 X11 会话");
         }
         use std::process::Stdio;
-        std::process::Command::new("python3")
-            .arg(&script)
+        #[cfg(windows)]
+        let mut cmd = {
+            // 嵌入式 Python + PyQt5 随安装包放在 {app}\runtime，用 pythonw.exe
+            // 避免弹出黑色控制台窗口；LITHESCAPE_APP_DIR 告诉 Qt 脚本资源位置。
+            let app = crate::platform::app_dir().unwrap_or_default();
+            let runtime = app.join("runtime");
+            let py = runtime.join("pythonw.exe");
+            let py = if py.is_file() {
+                py
+            } else {
+                std::path::PathBuf::from("pythonw.exe")
+            };
+            let mut c = std::process::Command::new(py);
+            c.env("LITHESCAPE_APP_DIR", &app);
+            if runtime.is_dir() {
+                let plugins = runtime.join("Lib\\site-packages\\PyQt5\\Qt\\plugins");
+                if plugins.is_dir() {
+                    c.env("QT_QPA_PLATFORM_PLUGIN_PATH", plugins.join("platforms"));
+                    c.env("QT_PLUGIN_PATH", &plugins);
+                }
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let mut paths = vec![runtime.clone()];
+                paths.extend(std::env::split_paths(&path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    c.env("PATH", joined);
+                }
+            }
+            // CREATE_NO_WINDOW：即使退回系统 pythonw 也不闪控制台。
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x08000000);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg(&script)
             .arg(port.to_string())
             .arg(QT_CTRL_PORT.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(not(windows))]
+        {
             // 系统升级加固：外部注入的 QT_QPA_PLATFORM_PLUGIN_PATH / QT_PLUGIN_PATH
             // 可能指向系统 Qt6 插件目录，PyQt5 加载错 ABI 的 libqxcb.so 会直接崩溃。
-            .env_remove("QT_QPA_PLATFORM_PLUGIN_PATH")
-            .env_remove("QT_PLUGIN_PATH")
+            cmd.env_remove("QT_QPA_PLATFORM_PLUGIN_PATH")
+                .env_remove("QT_PLUGIN_PATH");
             // deepin 会话里 QT_QPA_PLATFORM="dxcb;xcb"，但 pip 装的 PyQt5 自带
             // Qt 插件目录只有 libqxcb.so，没有 dxcb → Qt 启动即报
             // "Could not find the Qt platform plugin dxcb" 并退出，表现为
             // 开机后画廊打不开、桌面天气浮层不加载。这里显式钉死 xcb。
-            .env("QT_QPA_PLATFORM", "xcb")
-            .spawn()
-            .is_ok()
+            cmd.env("QT_QPA_PLATFORM", "xcb");
+            if std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland" {
+                eprintln!("[warn] Wayland 会话：画廊使用 xcb 插件，需 XWayland；面板打不开请切 X11 会话");
+            }
+        }
+        cmd.spawn().is_ok()
     })();
     if result {
         QT_LAST_SPAWN_MS.store(unix_millis(), Ordering::Release);
@@ -1212,13 +1250,7 @@ fn system_dark() -> bool {
     if last != 0 && now >= last && now - last < 15 {
         return DARK_VALUE.load(Ordering::Acquire);
     }
-    use std::process::Command;
-    let dark = Command::new("gsettings")
-        .args(["get", "com.deepin.dde.appearance", "gtk-theme"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("dark"))
-        .unwrap_or(false);
+    let dark = crate::platform::system_dark();
     DARK_VALUE.store(dark, Ordering::Release);
     DARK_CHECKED_AT.store(now, Ordering::Release);
     dark
@@ -2172,6 +2204,12 @@ mod tests {
         assert!(qt.contains("self._align_alert_to_time(self.m3_time, 0)") &&
                 qt.contains("self._align_alert_to_time(self.lbl_time, alert_tx)"),
                 "极致简约与浮光掠影都必须把预警胶囊/正文对齐时间墨迹左缘");
+        // 浮光掠影日期/农历必须共用时间墨迹左缘缩进，不能写死 6px：
+        // dseg7 等字形左留白大的字体时间墨迹左缘达 29px，写死 6px 会让日期偏左。
+        assert!(qt.contains("date_indent = self._time_left_bearing(self.lbl_time)") &&
+                qt.contains("self.lbl_date.setIndent(date_indent)") &&
+                qt.contains("self.lbl_lunar.setIndent(date_indent)"),
+                "浮光掠影日期/农历缩进须按时间墨迹左缘统一补偿，不能写死 6px");
         assert!(qt.contains("wlay = self.week.layout()") &&
                 qt.contains("week_left = max(0, left - DAY_ROW_GUTTER)") &&
                 qt.contains("wlay.setContentsMargins(week_left, wcm.top(), wcm.right(), wcm.bottom())"),
@@ -2835,6 +2873,18 @@ mod tests {
                 qt.contains("self._g_ink_bias = time_ink_bias(f_time)") &&
                 qt.contains("ink_y = int(round(-self._g_ink_bias))"),
                 "岁序迁流须做大小两规格且时间走统一墨迹中心补偿");
+        // 0.3.2「小卡换字体右侧/下边显示不全」根因：g_time 挂在高 th 的
+        // g_time_holder 内，label 放大到 label_h + 用户 ±15px 偏移后超出父矩形，
+        // Qt 默认把子控件裁到父矩形导致上下/右缘平切。改为挂顶层窗口按窗口绝对
+        // 坐标定位，并在 _stage_style 随 almanac_panel 同步显隐；阴影余量 16px。
+        assert!(qt.contains("self.g_time.setParent(self)") &&
+                qt.contains("self.g_time.hide()") &&
+                qt.contains("self.g_time.setVisible(key == \"almanac\")") &&
+                qt.contains("hp = self.g_time_holder.mapTo(self, QPoint(0, 0))") &&
+                qt.contains("self.g_time.setGeometry(hp.x(), hp.y() + gy, tw, label_h)") &&
+                qt.contains("place_g_time()") &&
+                qt.contains("label_h = max(th, int(math.ceil(cap_h + 16 + 2 * abs(ink_bias))))"),
+                "岁序迁流时间须挂顶层窗口并按窗口绝对坐标定位，避免父控件矩形裁切数字，且阴影余量须 >=16px");
         // 右对齐三行统一预留描边余量：QGraphicsDropShadowEffect 裁到 label 矩形，
         // 文字贴右缘时末位数字（如「1」）会被平切；必须用 setContentsMargins
         // 留右余量而非 QSS padding-right（后者配合 AlignRight 会把整串数字左移
@@ -2866,15 +2916,17 @@ mod tests {
                 qt.contains("alert_h = self._alert_box_height(max(1, content_w)) if show_alerts else 0") &&
                 qt.contains("if self.expanded and not small:\n            h += self.row_h * len(getattr(self, \"_rows\", [])) + 6"),
                 "岁序迁流天气行到预警胶囊须留出宽松呼吸，并计入预警常驻高度、大卡展开七日天气");
-        // 间距参考浮光掠影：时间占位按墨迹高度（不用完整行框避免空一大截），
-        // 时间→日期用独立 spacer 撑开 13px，日期↔天气行紧凑 gap=px(2)，大小卡同比缩放。
+        // 间距一致性：时间占位按墨迹高度（不用完整行框避免空一大截），
+        // 时间→日期用统一呼吸 TIME_FOLLOW_GAP（对齐极致简约时间→预警胶囊 17px）
+        // 反推 spacer 高度，日期↔天气行紧凑 gap=px(2)，大小卡同比缩放。
         assert!(qt.contains("th = max(1, int(math.ceil(cap_h)) + px(10))") &&
                 qt.contains("gap = px(2)") &&
-                qt.contains("time_gap = px(13)") &&
+                qt.contains("TIME_FOLLOW_GAP = 17") &&
+                qt.contains("time_gap = max(px(2), int(round(px(self.TIME_FOLLOW_GAP) - holder_ink_pad - 2 * gap)))") &&
                 qt.contains("self.g_time_spacer.setFixedHeight(time_gap)") &&
                 qt.contains("panel_h = th + gap + time_gap + gap + date_h + gap + wx_h") &&
                 qt.contains("self.g_date_row.layout().setSpacing(px(6))"),
-                "岁序迁流时间占位须按墨迹高度收紧、时间→日期与天气→预警间距须宽松、行间距与图标间距须与其它风格一致");
+                "岁序迁流时间占位须按墨迹高度收紧、时间→日期须按统一呼吸反推而非写死、行间距与图标间距须与其它风格一致");
         // 内容与宽度变化检测必须共用同一测量函数，避免小卡缩放系数漂移导致重复重排
         assert!(qt.contains("def _almanac_text_width_key(self, k=None, fm_t=None):") &&
                 qt.contains("self._g_text_w = self._almanac_text_width_key(k, fm_t)") &&
@@ -2942,7 +2994,7 @@ mod tests {
                 qt.contains("http_json(\"/weathercfg/set?icon_source=\" + val)") &&
                 qt.contains("set_wx_icon_source(val)"),
                 "设置页须提供「天气图标」按文字宽度自适应的下拉并即时切换图标来源");
-        // 腾讯图标不内置：按需从腾讯 CDN 加载，轻描边折中，失败回退内嵌白描。
+        // 腾讯图标不内置：初次运行后台全量缓存到用户状态目录，轻描边折中，失败回退内嵌白描。
         assert!(qt.contains("https://mat1.gtimg.com/pingjs/ext2020/weather/pc/icon/currentweather") &&
                 qt.contains("WxIconLoadTask") &&
                 qt.contains("WxIconSignals") &&
@@ -2951,6 +3003,14 @@ mod tests {
                 qt.contains("2 if soft else 4") &&
                 qt.contains("else:\n            _weather_icon_painter"),
                 "腾讯图标须在线按需加载 + 轻描边 + 失败回退内嵌白描");
+        // 0.3.2：初次运行即由后台线程把 42 码 × 昼夜全量缓存到状态目录，
+        // 已缓存的跳过（幂等），不随包分发；需经 QTimer.singleShot 在事件循环启动后触发。
+        assert!(qt.contains("_WX_ONLINE_CODES") &&
+                qt.contains("WxIconPrefetchTask") &&
+                qt.contains("def _wx_prefetch_start()") &&
+                qt.contains("QTimer.singleShot(0, _wx_prefetch_start)") &&
+                qt.contains("skip_existing=True"),
+                "腾讯图标须在初次运行后台全量预缓存到状态目录（幂等、不阻塞 GUI）");
         // 三卡 + 七日行 + 时段格都透传 raw_code/desc/period，避免只有顶部换图标。
         assert!(qt.contains("set_wx_icon_source(cfg.get(\"icon_source\", \"builtin\"))") &&
                 qt.contains("raw_code=d.get(\"raw_code\", \"\")") &&
@@ -3020,5 +3080,44 @@ mod tests {
                 qt.contains("pm = _wx_fit_content(pm.toImage(), pm.width())") &&
                 qt.contains("pm = _wx_fit_content(img, max(img.width(), img.height()))"),
                 "内置白描与开源天气图标须逐张对齐腾讯图标大小与中心位置");
+    }
+
+    #[test]
+    fn windows_port_wiring_complete() {
+        // 同一仓库双平台：系统差异全部收口到 platform 抽象层，业务/前端资源共享。
+        let plat = include_str!("platform.rs");
+        let win = include_str!("platform/win.rs");
+        let tray_win = include_str!("tray_win.rs");
+        let updater_win = include_str!("updater_win.rs");
+        let updater = include_str!("updater.rs");
+        let gal_rs = include_str!("gallery.rs");
+        let main_rs = include_str!("main.rs");
+        let qt = include_str!("gallery_qt.py");
+        let iss = include_str!("../installer/LitheScape.iss");
+        let ps1 = include_str!("../build-windows.ps1");
+
+        assert!(plat.contains("pub fn app_dir()") && plat.contains("pub fn system_dark()"));
+        assert!(win.contains("SPI_SETDESKWALLPAPER") && win.contains("acquire_single_instance"));
+        assert!(tray_win.contains("Shell_NotifyIconW") && tray_win.contains("dispatch_click"));
+        assert!(updater_win.contains("launch_apply_helper") &&
+                updater_win.contains("/VERYSILENT"));
+        assert!(updater.contains("LitheScapeSetup-") &&
+                updater.contains("plausible_installer"));
+        assert!(main_rs.contains("mod platform;") && main_rs.contains("mod tray_win;"));
+        assert!(gal_rs.contains("pythonw.exe") && gal_rs.contains("LITHESCAPE_APP_DIR"));
+        // Qt 端 Windows 分支、标准文件对话框与天气浮层 WorkerW 层级
+        assert!(qt.contains("IS_WIN = (os.name == \"nt\")") &&
+                qt.contains("def _win_attach_workerw") &&
+                qt.contains("LITHESCAPE_APP_DIR") &&
+                qt.contains("GetForegroundWindow"));
+        // 用户级安装包（对齐 LitheTouch）与构建脚本版本单一来源
+        assert!(iss.contains("PrivilegesRequired=lowest") &&
+                iss.contains("Programs\\LitheScape") &&
+                iss.contains("PrepareToInstall"));
+        assert!(ps1.contains("Cargo.toml") && ps1.contains("ISCC.exe") &&
+                ps1.contains(".sha256"));
+        let ver = env!("CARGO_PKG_VERSION");
+        assert!(iss.contains(&format!("#define AppVersion \"{ver}\"")),
+                "installer/LitheScape.iss 的 AppVersion 须与 Cargo.toml 一致");
     }
 }

@@ -1,17 +1,33 @@
 [package]
 name = "lithescape"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "LitheScape daily wallpaper tray app for deepin V25"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-zbus = { version = "4.4", default-features = false, features = ["tokio"] }
-zvariant = "4.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(not(windows))'.dependencies]
+zbus = { version = "4.4", default-features = false, features = ["tokio"] }
+zvariant = "4.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_Storage_FileSystem",
+] }
 
 [profile.release]
 strip = true

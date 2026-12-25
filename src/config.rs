@@ -85,35 +85,33 @@ pub struct HistoryItem {
 const HISTORY_MAX: usize = 365;
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    crate::platform::home_dir()
 }
 
 pub fn config_path() -> PathBuf {
-    home_dir().join(".config/lithescape/config.json")
+    crate::platform::config_dir().join("config.json")
 }
 
 pub fn state_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/state.json")
+    crate::platform::state_dir().join("state.json")
 }
 
 pub fn save_dir() -> PathBuf {
-    home_dir().join("Pictures/BingWallpaper")
+    crate::platform::save_dir()
 }
 
 pub fn cache_dir() -> PathBuf {
-    home_dir().join(".cache/lithescape/thumbs")
+    crate::platform::cache_dir()
 }
 
 /// 历史归档文件路径
 pub fn history_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/history.json")
+    crate::platform::state_dir().join("history.json")
 }
 
 /// 收藏文件路径：与历史归档分开，不受 365 天裁剪影响，长期保留。
 pub fn favorites_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/favorites.json")
+    crate::platform::state_dir().join("favorites.json")
 }
 
 /// 读取收藏列表，按日期倒序（最新在前）。
@@ -354,7 +352,7 @@ impl Default for DailyMode {
 }
 
 pub fn weather_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/weather.json")
+    crate::platform::state_dir().join("weather.json")
 }
 
 /// 把已下线的卡片风格回退到 classic。0.2.78 早期版本曾提供 glass 风格，
@@ -389,7 +387,7 @@ pub fn save_weather(cfg: &WeatherConfig) {
 }
 
 pub fn daily_mode_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/daily-mode.json")
+    crate::platform::state_dir().join("daily-mode.json")
 }
 
 pub fn load_daily_mode() -> DailyMode {
@@ -457,7 +455,7 @@ impl Default for FavSlideshow {
 }
 
 pub fn fav_slideshow_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/fav-slideshow.json")
+    crate::platform::state_dir().join("fav-slideshow.json")
 }
 
 pub fn load_fav_slideshow() -> FavSlideshow {
@@ -505,7 +503,7 @@ impl Default for SmartPause {
 }
 
 pub fn smart_pause_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/smart-pause.json")
+    crate::platform::state_dir().join("smart-pause.json")
 }
 
 pub fn load_smart_pause() -> SmartPause {
@@ -546,7 +544,7 @@ impl Default for Prefs {
 }
 
 pub fn prefs_path() -> PathBuf {
-    home_dir().join(".local/state/lithescape/prefs.json")
+    crate::platform::state_dir().join("prefs.json")
 }
 
 pub fn load_prefs() -> Prefs {

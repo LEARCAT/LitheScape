@@ -51,7 +51,7 @@ fn active_window_state() -> Option<String> {
 }
 
 /// 当前活动窗口是否最大化（全屏也视为最大化）。
-fn detect() -> bool {
+pub fn detect() -> bool {
     active_window_state().map(|props| {
         props.contains("_NET_WM_STATE_MAXIMIZED_HORZ")
             || props.contains("_NET_WM_STATE_MAXIMIZED_VERT")

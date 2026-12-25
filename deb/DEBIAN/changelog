@@ -1,3 +1,25 @@
+lithescape (0.3.2) unstable; urgency=medium
+
+  * 修复岁序迁流时间数字「下方/右侧被切」：时间 label 挂 QGraphicsDropShadowEffect
+    时绘制被裁到自身矩形，原先挂在高度仅 th 的 holder 内、label 放大到墨迹+阴影
+    并叠加用户 ±15px 偏移后超出父矩形，上下/右缘被平切；改为将时间 label 挂到
+    顶层窗口并按窗口绝对坐标定位，随风格切换同步显隐，阴影余量加到 16px，
+    日期/天气列布局基准与墨迹中心补偿不变。浮光掠影/极致简约不受影响。
+  * 腾讯天气在线图标改为初次运行后台全量缓存到用户状态目录（wx_icons，42 码×昼夜
+    共 84 张、幂等补齐、不阻塞首帧），安装目录只读也可正常使用，版权署名不变。
+  * 代码清理与逻辑优化：移除两端均未引用的死代码，按平台精确收窄 deepin/DBus
+    专用函数，Linux 与 Windows 交叉编译均零告警。
+  * 修复 Windows 适配重构引入的 Linux 托盘回归：D-Bus Connection 此前被放入
+    局部块、块结束即 drop，导致 SNI 对象/单实例锁/服务名失效、托盘图标消失；
+    改为绑定到 main 顶层作用域，托盘注册全程在线。
+  * 同一仓库新增 Windows 10/11 x64 支持：平台抽象层隔离系统差异，Win32 托盘、
+    Inno Setup 用户级安装包、Gitee/GitHub Release 自动更新与校验、WorkerW 天气
+    浮层（壁纸之上、应用之下），功能与样式与 Linux 端保持一致。
+  * 双系统共享开发目录同步脚本（sync-dev.sh / sync-dev.ps1），便于在 Linux 与
+    Windows 之间切换继续开发同一份源码。
+
+ -- 李军 <bodi@localhost>  Fri, 25 Dec 2026 12:35:00 +0800
+
 lithescape (0.3.1) unstable; urgency=medium
 
   * 代码清理与逻辑优化：移除未使用局部变量、无效字体度量返回值与冗余布局激活，

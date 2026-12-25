@@ -9,10 +9,13 @@ use crate::config::{
     save_fav_slideshow, Config, HistoryItem, MetaInfo, State,
 };
 use crate::{bing, VERSION};
+#[cfg(not(windows))]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+#[cfg(not(windows))]
 use zbus::interface;
+#[cfg(not(windows))]
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -110,6 +113,7 @@ impl Shared {
     }
 }
 
+#[cfg(not(windows))]
 fn menu_item(id: i32, label: &str, enabled: bool) -> OwnedValue {
     let mut props: HashMap<String, OwnedValue> = HashMap::new();
     props.insert("label".into(), Value::new(label).try_to_owned().unwrap());
@@ -126,6 +130,7 @@ fn menu_item(id: i32, label: &str, enabled: bool) -> OwnedValue {
         .unwrap()
 }
 
+#[cfg(not(windows))]
 fn menu_layout() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>) {
     // 不因 busy 把整组操作置灰：Qt 菜单在项被禁用时会忽略点击，
     // 用户感知就是「托盘点击没反应」。改为全部可用，由 handle_click
@@ -147,18 +152,22 @@ fn menu_layout() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>) {
     (0, props, children)
 }
 
+#[cfg(not(windows))]
 pub struct SniItem {
     /// 菜单/托盘点击统一投递给主循环，绝不在 DBus 回调里做耗时操作
     click_tx: ClickSender,
 }
 
+#[cfg(not(windows))]
 impl SniItem {
     pub fn new(click_tx: ClickSender) -> Self {
         Self { click_tx }
     }
 }
 
+#[cfg(not(windows))]
 #[interface(name = "org.kde.StatusNotifierItem")]
+#[cfg(not(windows))]
 impl SniItem {
     #[zbus(property, name = "Category")]
     fn category(&self) -> String {
@@ -252,12 +261,15 @@ impl SniItem {
 }
 
 /// 菜单点击发送端：由 event() 持有，只负责投递 id，绝不在 DBus 回调里执行业务逻辑。
+#[cfg(not(windows))]
 type ClickSender = Arc<Mutex<Option<UnboundedSender<i32>>>>;
 
+#[cfg(not(windows))]
 pub struct DbMenu {
     click_tx: ClickSender,
 }
 
+#[cfg(not(windows))]
 impl DbMenu {
     pub fn new(click_tx: ClickSender) -> Self {
         Self { click_tx }
@@ -273,7 +285,7 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
     match id {
         ID_NOW => {
             if !shared.begin_busy() {
-                bing::notify("请稍候", "正在更换壁纸，完成后再试");
+                crate::platform::notify("请稍候", "正在更换壁纸，完成后再试");
                 return;
             }
             let cfg = shared.cfg.lock().map(|c| c.clone()).unwrap_or_default();
@@ -281,8 +293,8 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             std::thread::spawn(move || {
                 let _guard = sh.busy_guard();
                 match bing::apply(0, true, &cfg) {
-                    Ok(msg) => bing::notify("壁纸已更新", &msg),
-                    Err(e) => bing::notify("更换失败", &e),
+                    Ok(msg) => crate::platform::notify("壁纸已更新", &msg),
+                    Err(e) => crate::platform::notify("更换失败", &e),
                 }
             });
         }
@@ -299,7 +311,7 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                         else { "壁纸画廊" };
             let port = shared.gallery_port.lock().map(|p| *p).unwrap_or(0);
             if port == 0 {
-                bing::notify(label, "画廊服务未启动，请重启程序");
+                crate::platform::notify(label, "画廊服务未启动，请重启程序");
                 return;
             }
             let items = shared
@@ -308,7 +320,7 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
                 .map(|p| p.clone())
                 .unwrap_or_default();
             if items.is_empty() && !settings {
-                bing::notify(label, "壁纸列表加载中，请稍后再点一次");
+                crate::platform::notify(label, "壁纸列表加载中，请稍后再点一次");
             }
             // 只预热「当前要显示的那一张」大图：弹窗后画廊立刻要显示它。
             // 不再全量预热所有壁纸——导入大量图片后，逐个下载几百张会和画廊
@@ -342,7 +354,9 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
     }
 }
 
+#[cfg(not(windows))]
 #[interface(name = "com.canonical.dbusmenu")]
+#[cfg(not(windows))]
 impl DbMenu {
     #[zbus(property, name = "Version")]
     fn version(&self) -> u32 {
@@ -408,7 +422,7 @@ impl DbMenu {
 /// 下载过程静默，不弹通知。
 fn check_update(update_tx: Option<UnboundedSender<PathBuf>>) {
     // 1) 点击即反馈：立刻弹「正在检查更新」，避免用户以为没反应
-    let id = bing::notify_progress("软件更新", "正在检查更新…", 0, 0).unwrap_or(0);
+    let id = crate::platform::notify_progress("软件更新", "正在检查更新…", 0, 0).unwrap_or(0);
 
     // 2) 下载阶段静默，不逐百分比推送通知
     let (msg, deb) = crate::updater::prepare_update(VERSION);
@@ -419,9 +433,20 @@ fn check_update(update_tx: Option<UnboundedSender<PathBuf>>) {
     } else {
         msg
     };
-    let _ = bing::notify_progress("软件更新", &final_msg, 100, id);
+    let _ = crate::platform::notify_progress("软件更新", &final_msg, 100, id);
 
     if let Some(path) = deb {
+        #[cfg(windows)]
+        {
+            // Windows：下载完成后拉起独立助手并主动退出，助手等待本进程
+            // 退出后静默安装新版并拉起，避免 exe 被占用导致覆盖失败。
+            let _ = update_tx;
+            if crate::updater_win::launch_apply_helper(&path) {
+                crate::gallery::quit_qt_gallery();
+                std::process::exit(0);
+            }
+        }
+        #[cfg(not(windows))]
         if let Some(tx) = update_tx {
             let _ = tx.send(path);
         }
@@ -491,7 +516,7 @@ pub fn spawn_startup_apply(shared: Shared) {
                 crate::config::save_daily_mode(&d);
                 eprintln!("[info] 启动已切换为每日壁纸");
             }
-            Err(e) => bing::notify("轻格壁纸", &format!("启动时设置壁纸失败：{e}")),
+            Err(e) => crate::platform::notify("轻格壁纸", &format!("启动时设置壁纸失败：{e}")),
         }
     });
 }
@@ -538,7 +563,7 @@ pub fn start_favorite_rotation() {
         Err(e) => {
             // 失败时清空计时，下一轮尽快重试
             fav_cfg.last_switch.clear();
-            bing::notify("收藏轮播失败", &e);
+            crate::platform::notify("收藏轮播失败", &e);
         }
     }
     save_fav_slideshow(&fav_cfg);
@@ -651,7 +676,7 @@ pub fn spawn_favorite_rotation(shared: Shared) {
             }
             Err(e) => {
                 save_fav_slideshow(&fav_cfg);
-                bing::notify("收藏轮播失败", &e);
+                crate::platform::notify("收藏轮播失败", &e);
             }
         }
     });
@@ -707,9 +732,9 @@ pub fn spawn_periodic(shared: Shared) {
                     d.last_date = today.clone();
                     d.enabled = true;
                     crate::config::save_daily_mode(&d);
-                    bing::notify("每日壁纸已更新", &msg);
+                    crate::platform::notify("每日壁纸已更新", &msg);
                 }
-                Err(e) => bing::notify("检查更新失败", &e),
+                Err(e) => crate::platform::notify("检查更新失败", &e),
             }
         }
     });

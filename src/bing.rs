@@ -223,13 +223,16 @@ pub fn download_image_min(url: &str, dest: &Path, min_bytes: usize) -> Result<()
 /// 关键点：把子进程放进独立进程组，超时后整组杀掉，避免 dbus-send/gsettings
 /// 挂在 DDE 无响应的 DBus 调用上时留下僵尸进程或继续占用资源。
 fn cmd_output(argv: &[&str]) -> Option<std::process::Output> {
-    use std::os::unix::process::CommandExt;
     use std::sync::mpsc;
 
     let mut command = Command::new(argv[0]);
     command.args(&argv[1..]);
-    // 独立进程组，便于超时后连带子进程一起清理
-    command.process_group(0);
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::process::CommandExt;
+        // 独立进程组，便于超时后连带子进程一起清理
+        command.process_group(0);
+    }
     let child = match command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -246,10 +249,19 @@ fn cmd_output(argv: &[&str]) -> Option<std::process::Output> {
     match rx.recv_timeout(CMD_TIMEOUT) {
         Ok(Ok(out)) => Some(out),
         _ => {
-            // 杀掉整个进程组（负 pid 已包含子进程本身，无需再单独杀一次）
-            let _ = Command::new("kill")
-                .args(["-9", &format!("-{pid}")])
-                .output();
+            #[cfg(not(windows))]
+            {
+                // 杀掉整个进程组（负 pid 已包含子进程本身，无需再单独杀一次）
+                let _ = Command::new("kill")
+                    .args(["-9", &format!("-{pid}")])
+                    .output();
+            }
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .output();
+            }
             eprintln!("[warn] 命令超时已终止: {} (pid {pid})", argv[0]);
             None
         }
@@ -489,12 +501,14 @@ fn write_restore_root(path: &Path, root: &serde_json::Value) {
     }
 }
 
+#[cfg(not(windows))]
 fn restore_table_path() -> PathBuf {
     home_dir().join(".config/dde-appearance/config.json")
 }
 
 /// 恢复表是否含脏数据：非法显示器名（DBus 超时错误文本）或指向系统壁纸的条目。
 /// dconfig 只要发现一条非法 wpIndex 就判整个配置非法，桌面会回退系统默认壁纸。
+#[cfg(not(windows))]
 fn restore_table_is_dirty() -> bool {
     let Ok(raw) = fs::read_to_string(restore_table_path()) else {
         return false;
@@ -542,6 +556,7 @@ fn restore_table_is_dirty() -> bool {
 /// 这里在 DDE 启动稳定后分几轮复查：清理脏恢复表（纯文件，不触发新的 DBus
 /// 超时），并在桌面仍是系统默认时主动补设一次壁纸触发 dde-shell 重绘。
 /// 仅在开机调用一次，不拖慢日常手动换壁纸。
+#[cfg(not(windows))]
 pub fn spawn_boot_restore_guard() {
     std::thread::spawn(move || {
         for wait in [3u64, 7, 12] {
@@ -590,6 +605,7 @@ pub fn spawn_boot_restore_guard() {
 ///   1) 每日壁纸：本地归档里 bing_{enddate}_*.jpg（enddate 为 8 位日期）；
 ///   2) 收藏/本地图：历史与收藏里 enddate 命中、且 image_url 是存在的 file:// 路径。
 /// 返回 None 表示找不到可靠的旧壁纸，此时调用方应跳过校准，绝不用空值写表。
+#[cfg(not(windows))]
 pub fn last_known_wallpaper() -> Option<PathBuf> {
     let st: State = load_state();
     if st.last_date.is_empty() {
@@ -645,6 +661,7 @@ pub fn last_known_wallpaper() -> Option<PathBuf> {
 /// 新壁纸下载失败时不会执行，导致恢复表里残留历史脏记录（如 DBus 超时写入的
 /// 系统壁纸 uri）。开机先跑这个，即使新壁纸没下载下来，DDE 按恢复表恢复的也是
 /// 上次那张，不会闪成系统壁纸；等下载完成 apply/set_wallpaper 再切成新的。
+#[cfg(not(windows))]
 pub fn calibrate_restore_on_boot() {
     let Some(path) = last_known_wallpaper() else {
         return; // 找不到可靠旧壁纸，保持恢复表原样，绝不用空值写坏
@@ -813,6 +830,7 @@ pub fn apply_favorite(item: &crate::config::HistoryItem) -> Result<String, Strin
 }
 
 /// 读取系统壁纸轮播配置（DBus 属性 WallpaperSlideShow，形如 {"DP-0&&1":"900"}）
+#[cfg(not(windows))]
 fn get_slideshow() -> String {
     cmd(&appearance_dbus(
         "org.freedesktop.DBus.Properties.Get",
@@ -835,6 +853,7 @@ fn get_slideshow() -> String {
 
 /// 禁用 deepin 系统自带的壁纸自动更换（把每个监控的轮播间隔设为 0）
 /// 返回原配置 JSON，供将来恢复；已禁用或读取失败时返回空串
+#[cfg(not(windows))]
 pub fn disable_system_slideshow() -> String {
     let raw = get_slideshow();
     if raw.is_empty() || raw == "{}" {
@@ -869,6 +888,7 @@ pub fn disable_system_slideshow() -> String {
 }
 
 /// 恢复系统壁纸轮播配置
+#[cfg(not(windows))]
 pub fn restore_slideshow(raw: &str) -> bool {
     if raw.is_empty() {
         return false;
@@ -905,6 +925,7 @@ pub fn notify(title: &str, body: &str) {
 /// 发送一条带 replaces_id 的通知，返回通知 id 供后续替换。
 /// 用 gdbus 直接调 org.freedesktop.Notifications.Notify；percent 写入 value
 /// 提示，调用方只传 0/100 表示开始与结束。
+#[cfg(not(windows))]
 pub fn notify_progress(title: &str, body: &str, percent: u32, replaces_id: u32) -> Option<u32> {
     // 0.2.87：更新通知开关已移除，进度通知恒开启。
     let pct = percent.min(100) as i32;
@@ -1008,8 +1029,10 @@ mod tests {
                 "同步须把切换基准对齐到当前壁纸");
 
         let main_src = include_str!("main.rs");
-        assert!(main_src.contains("bing::sync_rotation_baseline(&config::load_state().last_date)"),
+        assert!(main_src.contains("platform::sync_rotation_baseline(&config::load_state().last_date)"),
                 "启动时须按当前实际壁纸对齐轮播基准");
+        assert!(include_str!("platform.rs").contains("crate::bing::sync_rotation_baseline(enddate)"),
+                "platform 的 Linux 分支须转发到 bing::sync_rotation_baseline");
     }
 
     #[test]
@@ -1034,7 +1057,7 @@ mod tests {
                 "收藏/本地图的 file:// 路径也须能反推");
 
         let main_src = include_str!("main.rs");
-        let cal = main_src.find("bing::calibrate_restore_on_boot()").unwrap();
+        let cal = main_src.find("platform::calibrate_restore_on_boot()").unwrap();
         let apply = main_src.find("tray::spawn_startup_apply").unwrap();
         assert!(cal < apply,
                 "恢复表校准必须在启动换壁纸线程之前执行，先清脏记录");
@@ -1103,7 +1126,7 @@ mod tests {
                 "脏表判定须同时覆盖非法显示器名与系统壁纸 uri");
 
         let main_src = include_str!("main.rs");
-        let wire = main_src.find("bing::spawn_boot_restore_guard()").unwrap();
+        let wire = main_src.find("platform::spawn_boot_restore_guard()").unwrap();
         let startup = main_src.find("tray::spawn_startup_apply").unwrap();
         assert!(wire > startup,
                 "开机兜底守护须在启动换壁纸之后挂上，覆盖其后的 DDE 写脏");

@@ -1,9 +1,9 @@
 # 轻格壁纸 LitheScape
 
-一个为 **deepin V25** 编写的桌面壁纸与天气应用。Rust 单二进制 + zbus 直连 SNI，不依赖 GTK / AppIndicator；壁纸画廊为 **PyQt5 原生窗口**，托盘常驻，支持必应每日壁纸、收藏壁纸轮播与桌面天气浮层。
+一个为 **deepin V25 / Windows** 编写的桌面壁纸与天气应用。主程序为 Rust 单二进制，业务代码跨平台共享，系统层通过 `src/platform.rs` 抽象隔离；壁纸画廊为 **PyQt5 原生窗口**，托盘常驻，支持必应每日壁纸、收藏壁纸轮播与桌面天气浮层。Linux 端用 zbus 直连 SNI（不依赖 GTK / AppIndicator），Windows 端用 Win32 托盘与 WorkerW 桌面层级。
 
-- 当前版本：**0.3.1**
-- 适用环境：deepin V25、amd64（二进制依赖 GLIBC 2.34 及以上）
+- 当前版本：**0.3.2**
+- 适用环境：deepin V25、amd64（deb 二进制依赖 GLIBC 2.34 及以上）；Windows 10/11 x64（Inno Setup 用户级安装包，无需管理员权限）
 - 许可证：[GPL-3.0-or-later](LICENSE)
 
 ## 仓库与下载
@@ -80,12 +80,12 @@ sudo apt install python3 python3-pyqt5 xdotool
 
 ## 安装
 
-图形方式：双击 `lithescape_0.3.1_amd64.deb`，用系统安装器安装。
+图形方式：双击 `lithescape_0.3.2_amd64.deb`，用系统安装器安装。
 
 命令行方式：
 
 ```bash
-sudo dpkg -i lithescape_0.3.1_amd64.deb
+sudo dpkg -i lithescape_0.3.2_amd64.deb
 sudo apt install -f        # 如提示缺依赖，自动补齐
 ```
 
@@ -123,6 +123,22 @@ sudo apt install -f        # 如提示缺依赖，自动补齐
 画廊脚本 `src/gallery_qt.py` 通过 `include_str!` 内嵌进二进制，改完 Python 需重新编译才会进入 deb。
 
 受限环境（如安全策略拦截 cargo 设置 mtime）下 `build.sh` 会自动启用 `nomtime.c` 时间戳兼容层，正常环境无害。
+
+### Windows 构建
+
+Windows 版与 Linux 版共用同一仓库、同一套业务代码与前端资源，仅系统适配层不同（`src/platform.rs`、`src/platform/win.rs`、`src/tray_win.rs`、`src/updater_win.rs`）。在 Windows 10/11 x64 上准备 Rust（MSVC 工具链）、Inno Setup 6 与 Python 3（含 PyQt5）后：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 `
+    -IsccPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+    -RuntimeDir "D:\lithescape\runtime"
+```
+
+- `-RuntimeDir` 指向预先准备好的嵌入式 Python + PyQt5 运行时目录（内含 `pythonw.exe` 与 `PyQt5`）；不传则用 `-PythonExe` 现场创建 venv 并安装 PyQt5。
+- 脚本从 `Cargo.toml` 读版本号并校验 `installer/LitheScape.iss` 的 `AppVersion` 一致，产出 `artifacts/windows/installer/LitheScapeSetup-<版本>.exe` 与同名 `.exe.sha256`。
+- 安装目录为 `%LOCALAPPDATA%\Programs\LitheScape`（用户级安装，`PrivilegesRequired=lowest`，无需管理员）；配置在 `%APPDATA%\LitheScape`，壁纸/收藏/天气/更新包在 `%LOCALAPPDATA%\LitheScape`，均不在安装目录内，覆盖安装与卸载不会清掉用户数据。
+- 自动更新与 Linux 端对齐：双端 Release 探测取较高版本 → 下载 `LitheScapeSetup-<版本>.exe` → 校验 `.sha256` → 独立助手 `LitheScapeUpdate.exe` 等待主程序退出 → Inno Setup 静默安装 → 启动新版；安装前先静默卸载旧版保证目录纯净。
+- 桌面天气浮层通过把窗口挂到 Explorer 的 WorkerW 实现「壁纸之上、应用之下」，与 Linux 的 EWMH BELOW 层级等价；画廊、天气卡片、8 种天气图标与全部设置项与 Linux 版保持一致。
 
 ## 配置
 

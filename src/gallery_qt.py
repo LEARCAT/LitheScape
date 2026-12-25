@@ -48,8 +48,31 @@ from PyQt5.QtNetwork import QTcpServer, QHostAddress
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 CTRL_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 28765
 BASE = "http://127.0.0.1:%d" % PORT
-# Lucide 开源图标（ISC 许可），随 deb 安装；源脚本目录优先（便于本地调试）。
-ICON_DIR = os.environ.get("LITHESCAPE_ICONS", "/usr/share/lithescape/icons")
+# 平台与统一目录约定：
+#   Linux  : /usr/share/lithescape（图标/字体/署名），~/.config/lithescape，
+#            ~/.local/state/lithescape，~/.cache/lithescape
+#   Windows : {app}（由 LITHESCAPE_APP_DIR 传入，含 icons/fonts/runtime），
+#            %APPDATA%\LitheScape，%LOCALAPPDATA%\LitheScape
+IS_WIN = (os.name == "nt")
+_APP_DIR = os.environ.get("LITHESCAPE_APP_DIR", "")
+if IS_WIN:
+    if not _APP_DIR:
+        _APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
+    _APP_DIR = os.path.abspath(_APP_DIR)
+    _LOCAL_APPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+    _STATE_DIR = os.path.join(_LOCAL_APPDATA, "LitheScape")
+    _CACHE_DIR = os.path.join(_STATE_DIR, "cache")
+    _APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
+    _CONFIG_DIR = os.path.join(_APPDATA, "LitheScape")
+else:
+    _STATE_DIR = os.path.expanduser("~/.local/state/lithescape")
+    _CACHE_DIR = os.path.expanduser("~/.cache/lithescape")
+    _CONFIG_DIR = os.path.expanduser("~/.config/lithescape")
+
+# Lucide 开源图标（ISC 许可），随 deb / 安装包安装；源脚本目录优先（便于本地调试）。
+ICON_DIR = os.environ.get(
+    "LITHESCAPE_ICONS",
+    os.path.join(_APP_DIR, "icons") if IS_WIN else "/usr/share/lithescape/icons")
 _ICON_CACHE = {}
 def icon_pixmap(name, size, color=None, dy=0):
     """加载随包安装的 Lucide PNG 图标，带缓存；缺图时返回空图不崩溃。
@@ -200,7 +223,7 @@ TIME_FONTS = [
     TimeFont("sairastencil", "模板科技", "Saira Stencil One", 400, False),
     TimeFont("fugaz",     "霓虹厚体",   "Fugaz One",        400, False),
 ]
-FONT_DIR = "/usr/share/fonts/truetype/lithescape"
+FONT_DIR = os.path.join(_APP_DIR, "fonts") if IS_WIN else "/usr/share/fonts/truetype/lithescape"
 # 字号/位置的可调区间集中定义：下拉选项与渲染 clamp 共用同一份，
 # 避免两处数字漂移（用户要求 80~120% / -15~15）。
 TIME_SCALE_VALUES = (80, 90, 100, 110, 120)
@@ -259,7 +282,7 @@ def _is_descendant(parent, obj):
 
 # Qt 脚本异常兜底：字体渲染/设置回调一旦抛 Python 异常，绝不让它带崩常驻画廊。
 # 日志落盘便于事后定位，但用户侧表现为「字体没切成/回退默认」，而不是程序消失。
-_EXCEPTION_LOG = os.path.expanduser("~/.local/state/lithescape/qt-exceptions.log")
+_EXCEPTION_LOG = os.path.join(_STATE_DIR, "qt-exceptions.log")
 # 同一处异常 5 秒内只落盘一次：滚轮连续切字体时异常可能高频重复，
 # 不节流的话日志会瞬间膨胀。日志只用于事后定位，重复条目没有价值。
 _EXCEPTION_LAST = {}
@@ -537,7 +560,7 @@ THUMB_ROWS = 4
 # 桌面天气卡片宽度：城市定位框与之同宽（用户要求右侧/上侧距离一致）
 # 只给视口前后各一行预加载缩略图：收藏上百张时不再一次性读几百 MB 原图。
 THUMB_BUFFER_ROWS = 1
-THUMB_DISK_CACHE = os.path.expanduser("~/.cache/lithescape/thumbs")
+THUMB_DISK_CACHE = os.path.join(_CACHE_DIR, "thumbs")
 # 七日行自身左右内边距：对齐时间墨迹时要先扣掉它，否则星期列会多右移 4px。
 DAY_ROW_GUTTER = 4
 
@@ -636,6 +659,8 @@ def system_window_radius():
     窗口圆角存在 org.deepin.xsettings dtk-window-radius（本机为 8）；非 deepin
     环境或 gsettings 不可用时回退 8，保持与系统观感一致。
     """
+    if IS_WIN:
+        return 8
     try:
         out = subprocess.check_output(
             ["gsettings", "get", "org.deepin.xsettings", "dtk-window-radius"],
@@ -1031,6 +1056,10 @@ class NativeFileDialog(QObject):
         return m.group(1) if m else s.strip("'() ")
 
     def open(self, title="选择本地壁纸（可多选）", directory=""):
+        if IS_WIN:
+            # Windows 无 deepin DBus 文件对话框，直接用系统原生 QFileDialog。
+            QTimer.singleShot(0, self._fallback_dialog)
+            return
         self._done = False
         self._sigbuf = ""
         self.key = "lithescape_%d" % (int(time.time() * 1000) % 100000000)
@@ -1427,14 +1456,23 @@ def _weather_icon_painter(painter, kind, cx, cy, size, color):
     painter.drawPixmap(int(round(cx - target / 2.0)), int(round(cy - target / 2.0)), scaled)
 
 
-# 腾讯天气在线彩色图标（可选，不内置；按腾讯原始天气码 + 昼夜按需联网下载并缓存）。
+# 腾讯天气在线彩色图标（可选，不内置；初次运行后台全量缓存到状态目录，按需补齐）。
 # 与 tianqi.qq.com 网页现用图标一致：currentweather/{day|night}/{原始码}.png，
-# 40 个天气码 × 昼夜共 80 张，透明 PNG，单张约 2~5KB。首次使用/未命中时
-# 先回退内嵌「轻格白描」图标，下载完成后自动重绘，全程不阻塞 GUI 线程。
+# 42 个有效天气码 × 昼夜共 84 张，透明 PNG，单张约 2~5KB、合计约 200KB。
+# 权威码表取自 tianqi.qq.com 主 JS 的 weaherTypeKeys（"99" 码 CDN 无图，已剔除）。
+# 程序初次运行即由后台线程池一次性缓存到 _WX_ONLINE_DIR（仅用户状态目录，
+# 不随包分发、不改版权署名），之后仅缺图时按需补下；全程不阻塞 GUI 线程。
 _WX_ONLINE_BASE = "https://mat1.gtimg.com/pingjs/ext2020/weather/pc/icon/currentweather"
-_WX_ONLINE_DIR = os.path.expanduser("~/.local/state/lithescape/wx_icons")
-# 内置开源天气图标包（随 deb 安装；署名见 /usr/share/doc/lithescape/weather-icon-credits.txt）
-_WX_PACK_DIR = "/usr/share/lithescape/icons/weather"
+_WX_ONLINE_DIR = os.path.join(_STATE_DIR, "wx_icons")
+_WX_ONLINE_CODES = (
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09",
+    "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+    "30", "31", "32", "49", "53", "54", "55", "56", "57", "58",
+    "301", "302",
+)
+# 内置开源天气图标包（随 deb / 安装包安装；署名见 CREDITS.txt）
+_WX_PACK_DIR = os.path.join(_APP_DIR, "icons", "weather") if IS_WIN else "/usr/share/lithescape/icons/weather"
 _WX_PACK_SRC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", "weather")
 _WX_PACK_SOURCES = (
     "meteocons_fill", "meteocons_flat", "meteocons_line", "meteocons_mono",
@@ -1471,10 +1509,41 @@ def _wx_period():
 class WxIconSignals(QObject):
     """在线图标下载完成的信号载体（QRunnable 不是 QObject）。"""
     loaded = pyqtSignal(str, bool)    # (key="day_01", ok)
+    prefetched = pyqtSignal(int)      # 初次运行全量预取完成，参数为本次新下载张数
+
+
+def _wx_download_one(period, code, skip_existing=False):
+    """下载单张腾讯在线图标到磁盘缓存；返回 (key, ok, downloaded)。
+
+    skip_existing=True：已存在且非空则直接跳过（初次运行全量预取用，避免重复联网）。
+    """
+    key = "%s_%s" % (period, code)
+    ok = False
+    downloaded = False
+    try:
+        os.makedirs(_WX_ONLINE_DIR, exist_ok=True)
+        dest = os.path.join(_WX_ONLINE_DIR, key + ".png")
+        if skip_existing and os.path.isfile(dest) and os.path.getsize(dest) >= 100:
+            return key, True, False
+        url = "%s/%s/%s.png" % (_WX_ONLINE_BASE, period, code)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = r.read()
+        if len(data) < 100:
+            raise ValueError("empty icon")
+        # 预取与按需下载可能并发写同一图标，用不同临时名避免互相覆盖
+        tmp = dest + (".pf.tmp" if skip_existing else ".tmp")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+        ok, downloaded = True, True
+    except Exception:
+        pass
+    return key, ok, downloaded
 
 
 class WxIconLoadTask(QRunnable):
-    """后台下载腾讯在线图标到磁盘缓存，不碰 QPixmap（GUI 线程专属）。"""
+    """后台下载单张腾讯在线图标到磁盘缓存，不碰 QPixmap（GUI 线程专属）。"""
 
     def __init__(self, period, code, signals):
         super().__init__()
@@ -1484,25 +1553,26 @@ class WxIconLoadTask(QRunnable):
         self.setAutoDelete(True)
 
     def run(self):
-        key = "%s_%s" % (self.period, self.code)
-        ok = False
-        try:
-            os.makedirs(_WX_ONLINE_DIR, exist_ok=True)
-            dest = os.path.join(_WX_ONLINE_DIR, key + ".png")
-            url = "%s/%s/%s.png" % (_WX_ONLINE_BASE, self.period, self.code)
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=8) as r:
-                data = r.read()
-            if len(data) < 100:
-                raise ValueError("empty icon")
-            tmp = dest + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, dest)
-            ok = True
-        except Exception:
-            pass
+        key, ok, _ = _wx_download_one(self.period, self.code)
         self.signals.loaded.emit(key, ok)
+
+
+class WxIconPrefetchTask(QRunnable):
+    """初次运行后台全量预缓存：42 码 × 昼夜 = 84 张，已缓存的跳过，不阻塞 GUI。"""
+
+    def __init__(self, signals):
+        super().__init__()
+        self.signals = signals
+        self.setAutoDelete(True)
+
+    def run(self):
+        n = 0
+        for period in ("day", "night"):
+            for code in _WX_ONLINE_CODES:
+                _, _, downloaded = _wx_download_one(period, code, skip_existing=True)
+                if downloaded:
+                    n += 1
+        self.signals.prefetched.emit(n)
 
 
 _WX_ICON_SIGNALS = WxIconSignals()
@@ -1548,6 +1618,28 @@ def _wx_online_load_done(key, ok):
 
 
 _WX_ICON_SIGNALS.loaded.connect(_wx_online_load_done)
+
+
+def _wx_prefetch_done(n):
+    """初次运行全量预取结束（GUI 线程）：有新增就触发所有图标重绘一次。"""
+    if n > 0:
+        for w in _wx_live_icons():
+            try:
+                w.update()
+            except Exception:
+                pass
+
+
+_WX_ICON_SIGNALS.prefetched.connect(_wx_prefetch_done)
+
+
+def _wx_prefetch_start():
+    """启动后台全量预缓存（仅用户状态目录，不随包分发）。每次启动调一次，
+    已缓存的图标自动跳过，故只有初次运行真正联网；成本仅为 84 次 stat。"""
+    try:
+        _WX_ICON_POOL.start(WxIconPrefetchTask(_WX_ICON_SIGNALS))
+    except Exception:
+        pass
 
 
 def _wx_norm_code(raw_code):
@@ -1944,6 +2036,10 @@ class WeatherOverlay(QWidget):
     MINI_SMALL_SCALE = 230.0 / 320.0
     # 预警区统一间距：日期/农历行→胶囊、胶囊→正文都用这一个值，视觉一致才和谐。
     ALERT_GAP = 6
+    # 时间墨迹底 → 下方首行（极简为预警胶囊、岁序为日期行）的统一呼吸间距，
+    # 大卡 17px、小卡按 MINI_SMALL_SCALE 同比缩放。取极致简约实测观感为基准，
+    # 岁序迁流按它反推 time_gap，保证各风格时间下方文字间距一致、不空一大截。
+    TIME_FOLLOW_GAP = 17
 
     @staticmethod
     def _time_left_bearing(label):
@@ -2103,7 +2199,12 @@ class WeatherOverlay(QWidget):
         # 无框 + 工具窗（不进任务栏）+ 置底（桌面之上、应用窗口之下）。
         # 切勿改用 _NET_WM_WINDOW_TYPE_DESKTOP：deepin X11 下点击浮层会被压到
         # 壁纸以下「消失」，且置底 ARGB 透明被合成器丢弃变成黑底（0.2.59 实测）。
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnBottomHint)
+        # Windows 靠 WorkerW 层级保证「壁纸之上、应用之下」，不需要置底 hint；
+        # Linux 保留 WindowStaysOnBottomHint + EWMH BELOW（0.2.59 实测方案）。
+        if IS_WIN:
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        else:
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnBottomHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         # X11 句柄供置底/最小化守护使用（_win_wm_state / _set_below）。
@@ -2274,11 +2375,15 @@ class WeatherOverlay(QWidget):
         gp.setAlignment(Qt.AlignRight)
         self.g_time = QLabel("--:--")
         self.g_time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        # 时间绝对定位在 holder 内：上下位置偏移与墨迹补偿只动时间本身，
-        # 日期/天气行不受影响（与 classic/minimal 一致）。
+        # 时间绝对定位在顶层窗口：holder 只作布局占位（高度 th），而时间 label
+        # 需放大到「墨迹 + 阴影」(label_h > th) 并叠加用户 ±15px 位置偏移，
+        # 一旦挂在 holder 里，Qt 默认把子控件裁到父矩形，就会在偏移/换字体时
+        # 把时间数字上缘或下缘平切（2026-12-25 实测 fugaz 小卡下缘被切 13px、
+        # default 右缘被切 3px）。挂到顶层窗口并按窗口绝对坐标定位，即可彻底
+        # 消除父控件级裁切；显隐由 _stage_style 与 almanac_panel 同步。
         self.g_time_holder = QWidget()
         self.g_time_holder.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.g_time.setParent(self.g_time_holder)
+        self.g_time.setParent(self)
         # 时间→日期行的独立呼吸间距（参考浮光掠影 13px 时间/日期间距），
         # 与「日期行↔天气行」的紧凑间距分开控制，互不影响。
         self.g_time_spacer = QWidget()
@@ -2316,6 +2421,7 @@ class WeatherOverlay(QWidget):
             w.mouseReleaseEvent = lambda e: self._weather_clicked()
         self.stack.addWidget(self.almanac_panel)
         self.almanac_panel.hide()
+        self.g_time.hide()
 
         # 气象预警常驻区：大卡/小卡只要有预警，就直接在时间/天气行下方
         # 完整显示「类型·级别 + 详情正文」（正文自动换行），无需点击展开。
@@ -2378,7 +2484,7 @@ class WeatherOverlay(QWidget):
     def _read_weather_cfg_file():
         """直读磁盘天气配置（不依赖 Rust HTTP 服务，开机时序无竞态）。"""
         try:
-            p = os.path.expanduser("~/.local/state/lithescape/weather.json")
+            p = os.path.join(_STATE_DIR, "weather.json")
             with open(p, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             # 0.3.1：第三种风格内部 key 由 glance 改为 almanac，旧配置与
@@ -2519,6 +2625,9 @@ class WeatherOverlay(QWidget):
                 w = getattr(self, name, None)
                 if w is not None:
                     w.setVisible(name == met["panel"])
+            # 时间 label 挂在顶层窗口（见构造处），需随岁序迁流面板同步显隐。
+            if hasattr(self, "g_time"):
+                self.g_time.setVisible(key == "almanac")
             # 切风格时收起七天展开，避免 week 高度按旧面板计算造成重叠。
             if self.expanded:
                 self.expanded = False
@@ -2890,13 +2999,35 @@ class WeatherOverlay(QWidget):
         if cap_h <= 1:
             cap_h = fm_t.ascent() * 0.72
         th = max(1, int(math.ceil(cap_h)) + px(10))
+        # 0.3.2「时间下方被切」：time label 挂了 QGraphicsDropShadowEffect，
+        # 绘制被裁到 label 自身矩形；而 th 只有 capHeight+10，墨迹底可能贴到
+        # label 底缘，叠加阴影（blurRadius=4 + offset=1）后被平切。
+        # 只把 label 放大到「刚好容纳墨迹 + 阴影余量」，不要放大到完整字体行框：
+        # 墨迹中心经 ink_bias 补偿后落在 holder 中心，墨迹底相对 holder 顶
+        # = th/2 + cap_h/2（与 bias 无关），要求 label 底 >= 墨迹底 + 6px 阴影，
+        # 即 th/2 + label_h/2 - ink_bias >= th/2 + cap_h/2 + 8
+        # => label_h >= cap_h + 16 + 2*ink_bias（余量 16 覆盖 blurRadius=4 且
+        # 兼容 monoton 等字形溢出 capHeight 的字体，全矩阵上/下余量 >= 4px）。
+        # 若像初版那样把 label_h 取成完整行框（default 80px 时 125px），label
+        # 顶部会向上溢出窗口约 7px，带阴影的越界控件在切换风格时触发 X11 合成
+        # 右侧闪黑块（2026-12-25 实测）。按上式 default 仅需 91px，label 顶端
+        # 仍在窗口内，既不裁字也不越界；holder 高度 th 保持日期/天气列布局基准。
+        self._g_ink_bias = time_ink_bias(f_time)
+        ink_bias = self._g_ink_bias
+        label_h = max(th, int(math.ceil(cap_h + 16 + 2 * abs(ink_bias))))
+        label_pad = (label_h - th) / 2.0
         self._g_text_w = self._almanac_text_width_key(k, fm_t)
         self.g_time_holder.setFixedSize(tw, th)
         self.g_time.setFixedWidth(tw)
-        # 日期行↔天气行保持紧凑（2px）；时间→日期行用独立 spacer 撑开，
-        # 呼吸对齐浮光掠影（时间/日期间距 13px），用户 2026-12-24 定稿。
+        self.g_time.setFixedHeight(label_h)
+        # 日期行↔天气行保持紧凑（2px）；时间→日期行用独立 spacer 撑开。
+        # 0.3.2 间距一致性：以「时间墨迹底 → 下方首行」的统一呼吸
+        # TIME_FOLLOW_GAP（对齐极致简约时间→预警胶囊 17px，小卡同比）反推 spacer
+        # 高度，使换字体/大小卡自动保持同一观感；不再写死 13px 导致岁序迁流
+        # 时间下方空一大截（用户 2026-12-25 反馈「时间与日期间距太大」）。
         gap = px(2)
-        time_gap = px(13)
+        holder_ink_pad = max(0.0, (th - cap_h) / 2.0 - offset)
+        time_gap = max(px(2), int(round(px(self.TIME_FOLLOW_GAP) - holder_ink_pad - 2 * gap)))
         self.g_time_spacer.setFixedHeight(time_gap)
         gp = self.almanac_panel.layout()
         gp.setSpacing(gap)
@@ -2916,9 +3047,17 @@ class WeatherOverlay(QWidget):
         gp.activate()
         # 时间墨迹中心补偿：把偏差反向补到 label 的 y，所有字体（含新增的）
         # 数字墨迹中心都落在 holder 中心；用户位置偏移最后叠加。
-        self._g_ink_bias = time_ink_bias(f_time)
         ink_y = int(round(-self._g_ink_bias))
-        self.g_time.setGeometry(0, ink_y + offset, tw, th)
+        # label 放大后对半上移，抵消多出的高度，墨迹中心仍落在 th 中心。
+        # 时间 label 挂在顶层窗口（不裁剪子控件），故按窗口绝对坐标定位：
+        # holder 只提供布局占位与基准原点，label 上下超出 holder 也不会被平切；
+        # 再钳制 label 顶端不越过窗口上缘，避免带阴影的越界控件触发 X11 黑块。
+        def place_g_time():
+            gy = int(round(ink_y + offset - label_pad))
+            hp = self.g_time_holder.mapTo(self, QPoint(0, 0))
+            gy = max(gy, -(hp.y() - 2))
+            self.g_time.setGeometry(hp.x(), hp.y() + gy, tw, label_h)
+        place_g_time()
         # 预警常驻区：上方三行右对齐，预警胶囊/正文与七日天气左缘对齐上方天气行
         # 可见左缘（_align_alert_to_time → _almanac_weather_left_indent），不贴卡片左缘。
         # 天气行到预警胶囊留出明显呼吸（ALERT_GAP+4），与参考图一致。
@@ -2933,6 +3072,10 @@ class WeatherOverlay(QWidget):
             h += self.row_h * len(getattr(self, "_rows", [])) + 6
         w = m[0] + content_w + m[2]
         self.setFixedSize(w, h)
+        # setFixedSize 后布局可能重排 holder 原点，再按最终坐标对齐一次时间/预警。
+        gp.activate()
+        place_g_time()
+        self._align_alert_to_time(self.g_time, 0)
         scr = QApplication.desktop().availableGeometry(self)
         m_top, m_bottom, m_right = screen_margins(small)
         x = scr.right() - w - m_right
@@ -3009,6 +3152,11 @@ class WeatherOverlay(QWidget):
         """布局异常时只回退字体，不让异常冒泡到 Qt 事件循环。"""
         try:
             self._apply_geometry_impl()
+            # 切风格/大小卡会 setFixedSize 改变窗口尺寸；X11 ARGB 透明窗口
+            # resize 后右侧新暴露区域若等异步重绘，会短暂露出黑色底块
+            # （2026-12-25 实测：单窗口抓取 72 帧里偶发右侧 31px 全高黑块）。
+            # 同步重绘一次，确保新尺寸的完整透明背景立即提交给合成器。
+            self.repaint()
         except Exception:
             _write_exception("_apply_geometry")
             self._fallback_time_font()
@@ -3049,10 +3197,15 @@ class WeatherOverlay(QWidget):
         # 卡片宽度与竖线位置都不动，数字不再左右跳动（文本左对齐、左缘固定）。
         self.lbl_temp.setFixedWidth(_fixed_digit_width(self.lbl_temp.font(), _TEMP_W_TPL))
         self.lbl_range.setFixedWidth(_fixed_digit_width(self.lbl_range.font(), _RANGE_W_TPL))
-        # 日期/农历首字的字形左留白比大号时间数字小，视觉上会比时间靠左；
-        # 缩进 6px 让三者墨迹左边缘对齐（时间数字"1"底部横画在 x≈24）。
-        self.lbl_date.setIndent(6)
-        self.lbl_lunar.setIndent(6)
+        # 日期/农历墨迹左缘对齐时间数字墨迹左缘，与预警胶囊同一口径
+        # （_time_left_bearing）。旧写法写死 indent=6，只对 Noto Sans 等
+        # bearing≈6 的字体成立；dseg7 等字形左留白大的字体时间墨迹左缘达 29px，
+        # 日期/农历仍缩进 6px 就会比时间/胶囊明显偏左（用户 2026-12-25
+        # 红框反馈「浮光掠影排版错乱」）。统一按字体实测 bearing 自动补偿，
+        # 新增字体也自动适用，无需逐款手调。
+        date_indent = self._time_left_bearing(self.lbl_time)
+        self.lbl_date.setIndent(date_indent)
+        self.lbl_lunar.setIndent(date_indent)
         # 农历/温度范围是否显示由 _apply_visibility() 按开关决定，
         # 不再在这里无条件 setVisible(True) 覆盖用户设置。
         # 时间框高只按字号联动，不再计入上下位置偏移：偏移若参与高度计算，
@@ -3663,7 +3816,9 @@ class WeatherOverlay(QWidget):
         self._apply_geometry()
 
     def _init_x11(self):
-        """加载 libX11，准备全局鼠标位置/按键查询（只做一次）。"""
+        """加载 libX11，准备全局鼠标位置/按键查询（只做一次）。Windows 下恒为 None。"""
+        if IS_WIN:
+            return None
         if self._x11 is not None:
             return self._x11
         try:
@@ -3730,6 +3885,74 @@ class WeatherOverlay(QWidget):
         except Exception:
             return None
 
+    def _win_attach_workerw(self):
+        """Windows：把天气浮层挂到 Explorer 的 WorkerW，实现「壁纸之上、应用之下」。
+
+        经典 WorkerW 注入法：
+          1. 找到 Progman，发 0x052C 让 Explorer 创建 WorkerW 层；
+          2. EnumWindows 找到承载 SHELLDLL_DefView 的 WorkerW，取其后的 WorkerW
+             作为宿主（找不到则回退 Progman）；
+          3. 去掉 WS_EX_APPWINDOW、加 WS_EX_TOOLWINDOW（不进任务栏、不抢焦点），
+             再 SetParent 到宿主。WorkerW 位于壁纸之上、普通应用窗口之下，
+             且「显示桌面」不会把它最小化，等价于 Linux 的 EWMH BELOW。
+        挂载成功后不再重复；失败时允许后续 tick 重试（Explorer 可能尚未就绪）。
+        """
+        if not IS_WIN or getattr(self, "_workerw_done", False):
+            return False
+        try:
+            u32 = ctypes.windll.user32
+            u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            u32.FindWindowW.restype = ctypes.c_void_p
+            u32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                          ctypes.c_wchar_p, ctypes.c_wchar_p]
+            u32.FindWindowExW.restype = ctypes.c_void_p
+            u32.SendMessageTimeoutW.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            u32.SendMessageTimeoutW.restype = ctypes.c_void_p
+            u32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            u32.SetParent.restype = ctypes.c_void_p
+            u32.GetParent.argtypes = [ctypes.c_void_p]
+            u32.GetParent.restype = ctypes.c_void_p
+            u32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            u32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            u32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u32.GetWindowLongPtrW.restype = ctypes.c_void_p
+            u32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            u32.EnumWindows.restype = ctypes.c_bool
+
+            progman = u32.FindWindowW("Progman", None)
+            if not progman:
+                return False
+            res = ctypes.c_void_p()
+            u32.SendMessageTimeoutW(progman, 0x052C, 0, 0, 0x0001, 1000,
+                                    ctypes.byref(res))
+
+            found = []
+            CB = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def _cb(hwnd, _lparam):
+                if u32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None):
+                    nxt = u32.FindWindowExW(None, hwnd, "WorkerW", None)
+                    found.append(nxt if nxt else hwnd)
+                return True
+            u32.EnumWindows(CB(_cb), 0)
+
+            host = found[0] if found else progman
+            hwnd = ctypes.c_void_p(int(self.winId()))
+            GWL_EXSTYLE = -20
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_APPWINDOW = 0x00040000
+            style = int(u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) or 0)
+            style = (style & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
+            u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ctypes.c_void_p(style))
+            u32.SetParent(hwnd, ctypes.c_void_p(host))
+            if int(u32.GetParent(hwnd) or 0) == int(host):
+                self._workerw_done = True
+                return True
+        except Exception:
+            _write_exception("_win_attach_workerw")
+        return False
+
     def _set_below(self, on):
         """用 EWMH ClientMessage 给浮层加/去 _NET_WM_STATE_BELOW。
 
@@ -3737,7 +3960,11 @@ class WeatherOverlay(QWidget):
         浮层就从「应用之下」变成「应用之上」盖住窗口。Qt 的 setWindowFlags
         重设也无效；只有直接发 EWMH ClientMessage（等价于 wmctrl -b add,below）
         才能可靠恢复。on=True 加 BELOW，on=False 去 BELOW。
+        Windows 下改为挂载 WorkerW（壁纸之上、应用之下）。
         """
+        if IS_WIN:
+            self._win_attach_workerw()
+            return
         x = self._init_x11()
         if not x:
             return
@@ -3782,8 +4009,17 @@ class WeatherOverlay(QWidget):
         根治：每秒直读浮层 WM_STATE，只要「处于 Iconic 且配置 enabled」，
         就 hide()+show() 强制重新 map，随后重发 EWMH BELOW 恢复「应用之下」
         层级（0.2.66：KWin 在重新 map 时会丢 BELOW，否则卡片盖住应用）。
-        已实测连续 3 次稳定恢复。
+        已实测连续 3 次稳定恢复。Windows 下 WorkerW 子窗口不会被显示桌面最小化，
+        无需此守护。
         """
+        if IS_WIN:
+            # Explorer 刚启动时 WorkerW 可能尚未就绪，每秒重试挂载直到成功。
+            if not getattr(self, "_workerw_done", False):
+                tick = getattr(self, "_win_attach_tick", 0) + 1
+                self._win_attach_tick = tick
+                if tick % 60 == 0:
+                    self._win_attach_workerw()
+            return
         # 配置关闭时不去打扰（用户主动隐藏，尊重设置）。
         try:
             cfg = self._read_weather_cfg_file()
@@ -3905,7 +4141,7 @@ class CheckIcon(QWidget):
 
 # 0.2.99「关于」板块：版本号单一来源为 Cargo.toml；这里是 HTTP 不可用时的兜底，
 # gallery.rs 有断言锁定该常量与 Cargo.toml 版本一致，避免升版本漏改。
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 
 
 class SettingsAbout(QWidget):
@@ -3969,8 +4205,13 @@ class SettingsAbout(QWidget):
     def _show_credits(self):
         """直接展开全文的署名与许可弹窗（与 deb 内文档同源，无需点 Show Details）。"""
         text = ""
-        for p in ("/usr/share/doc/lithescape/weather-icon-credits.txt",
-                  os.path.join(_WX_PACK_SRC_DIR, "CREDITS.txt")):
+        candidates = ["/usr/share/doc/lithescape/weather-icon-credits.txt",
+                      os.path.join(_WX_PACK_SRC_DIR, "CREDITS.txt")]
+        if IS_WIN:
+            # Windows 安装包把署名放到 {app}\CREDITS-weather-icons.txt
+            candidates.insert(0, os.path.join(_APP_DIR, "CREDITS-weather-icons.txt"))
+            candidates.append(os.path.join(_WX_PACK_DIR, "CREDITS.txt"))
+        for p in candidates:
             try:
                 if os.path.isfile(p):
                     with open(p, "r", encoding="utf-8") as f:
@@ -3979,7 +4220,7 @@ class SettingsAbout(QWidget):
             except Exception:
                 pass
         if not text:
-            text = "未找到天气图标署名文件（/usr/share/doc/lithescape/weather-icon-credits.txt）。"
+            text = "未找到天气图标署名文件（CREDITS.txt）。"
 
         c = getattr(self, "c", LIGHT)
         dlg = QDialog(self)
@@ -7294,6 +7535,11 @@ class Gallery(QWidget):
         now = time.monotonic()
         if self._workarea_bottom and now - self._workarea_bottom[1] < 30:
             return self._workarea_bottom[0]
+        if IS_WIN:
+            # Windows 下 Qt 的 availableGeometry 已排除任务栏，无需 fork xprop/wmctrl。
+            bottom = self.app.primaryScreen().availableGeometry().bottom() + 1
+            self._workarea_bottom = (bottom, now)
+            return bottom
         scr = self.app.primaryScreen().geometry()
         bottom = None
         # 首选 EWMH 工作区：deepin 下 _NET_WORKAREA 精确排除 dock/taskbar。
@@ -7386,7 +7632,7 @@ class Gallery(QWidget):
         QTimer.singleShot(0, self._reapply_photo_size)
         # 工具窗口不进任务栏：窗口 ID 不变，skip_taskbar 属性只设一次，
         # 避免每次弹出都 fork wmctrl 拖慢速度。
-        if not self._taskbar_set:
+        if not IS_WIN and not self._taskbar_set:
             self._taskbar_set = True
             try:
                 subprocess.run(["wmctrl", "-i", "-r", hex(int(self.winId())),
@@ -7477,6 +7723,11 @@ class Gallery(QWidget):
             return True
         if aw is not None and _is_descendant(self, aw):
             return True
+        if IS_WIN:
+            try:
+                return int(ctypes.windll.user32.GetForegroundWindow()) == self.win_id
+            except Exception:
+                return True
         try:
             out = subprocess.check_output(["xdotool", "getactivewindow"], timeout=0.3)
             return int(out.decode().strip()) == self.win_id
@@ -7726,6 +7977,8 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     register_time_fonts()
+    # 初次运行后台一次性把 84 张腾讯天气图标缓存到用户状态目录（不阻塞首帧）
+    QTimer.singleShot(0, _wx_prefetch_start)
     g = Gallery(app)
     g.server.newConnection.connect(g.on_new_connection)
     sys.exit(app.exec_())

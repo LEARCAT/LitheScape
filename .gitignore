@@ -1,4 +1,6 @@
 /target/
+# Windows 构建产物（安装包、Python/PyQt5 运行时镜像）不入库，发布仓库保持纯源码
+/artifacts/
 # build.sh 产出的二进制，属编译产物不入库（发布仓库保持纯源码）
 /lithescape
 *.deb
@@ -16,6 +18,9 @@ deb/usr/share/fonts/
 deb/usr/share/lithescape/icons/
 # 打包暂存里的署名文档副本（源文件在 src/icons/weather/CREDITS.txt）
 deb/usr/share/doc/
+# 双系统开发目录同步脚本（本地工作流工具，不入库）
+sync-dev.sh
+sync-dev.ps1
 __pycache__/
 *.pyc
 *.pyo

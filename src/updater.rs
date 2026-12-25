@@ -1,12 +1,13 @@
-//! 软件更新：从 Gitee / GitHub Releases 探测最新版，下载 deb 并安装。
+//! 软件更新：从 Gitee / GitHub Releases 探测最新版，下载安装包并安装。
 //!
-//! 设计参考 LitheZones（同项目的成熟实现）：
+//! 设计参考 LitheZones（同项目的成熟实现），Windows 端参考 LitheTouch：
 //!   · Gitee / GitHub 两端 Release 都探测，版本取较高者，避免某一端发布
-//!     落后导致漏报新版；两端 assets 都带 deb 下载地址（Gitee 通过
+//!     落后导致漏报新版；两端 assets 都带安装包下载地址（Gitee 通过
 //!     /releases/{id}/attach_files 上传，匿名可读），平手优先 Gitee。
-//!   · 安装不追求零交互：先试 sudo -n（免密静默），失败再 pkexec（弹一次
-//!     系统密码框），最后退回 xdg-open 让系统安装器接管。密码不经本程序。
-//!   · 所有网络/安装动作都在 spawn_blocking 线程里，不卡托盘主循环。
+//!   · Linux：deb 包，依次试 sudo -n、pkexec、xdg-open 安装。
+//!   · Windows：LitheScapeSetup-<ver>.exe 安装包，SHA256 校验后由
+//!     --apply-update 独立助手等待父进程退出并静默安装（见 updater_win.rs）。
+//!   · 所有网络/安装动作都在独立线程里，不卡托盘主循环。
 
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -75,20 +76,25 @@ fn http_get(url: &str, timeout_secs: u64) -> Option<String> {
 pub struct Release {
     /// 纯版本号，如 0.1.2（去掉 v 前缀）。
     pub version: String,
-    /// deb 的匿名下载地址（优先 Gitee assets，缺失时 GitHub 补齐）。
+    /// 安装包的匿名下载地址（优先 Gitee assets，缺失时 GitHub 补齐）。
+    /// Linux 下是 .deb，Windows 下是 LitheScapeSetup-<ver>.exe。
     pub deb_url: Option<String>,
-    /// .deb.sha256 校验文件的匿名下载地址（有则严格校验，无则兼容放行）。
+    /// 安装包同名 .sha256 校验文件的匿名下载地址（有则严格校验，无则兼容放行）。
     pub sha256_url: Option<String>,
     /// 更新说明。
     pub notes: String,
 }
 
-/// 从已解析的 Release JSON 里取 .deb 下载地址（避免同一文本重复解析）。
+/// 从已解析的 Release JSON 里取安装包下载地址（避免同一文本重复解析）。
 fn json_deb_url_from(root: &Value) -> Option<String> {
     let assets = root.get("assets")?.as_array()?;
     for a in assets {
         let name = a.get("name")?.as_str()?;
-        if name.ends_with(".deb") {
+        #[cfg(windows)]
+        let hit = crate::updater_win::is_installer_name(name);
+        #[cfg(not(windows))]
+        let hit = name.ends_with(".deb");
+        if hit {
             if let Some(url) = a.get("browser_download_url")?.as_str() {
                 return Some(url.to_string());
             }
@@ -97,17 +103,22 @@ fn json_deb_url_from(root: &Value) -> Option<String> {
     None
 }
 
-/// 从 Release JSON 里取 .deb.sha256 校验文件地址。
-/// 校验文件与 deb 同名加 .sha256 后缀（如 lithescape_0.2.99_amd64.deb.sha256）。
-/// 只对 .deb.sha256 结尾的 asset 下手，避免把源码包的 .sha256 当成本包校验。
+/// 从 Release JSON 里取安装包同名 .sha256 校验文件地址。
+/// 校验文件与安装包同名加 .sha256 后缀
+/// （如 lithescape_0.2.99_amd64.deb.sha256 / LitheScapeSetup-0.3.2.exe.sha256）。
+/// 只对精确匹配的 asset 下手，避免把源码包的 .sha256 当成本包校验。
 fn json_sha256_url_from(root: &Value, deb_name: Option<&str>) -> Option<String> {
     let assets = root.get("assets")?.as_array()?;
     let want = deb_name.map(|n| format!("{n}.sha256"));
+    #[cfg(windows)]
+    let fallback_ext = ".exe.sha256";
+    #[cfg(not(windows))]
+    let fallback_ext = ".deb.sha256";
     for a in assets {
         let name = a.get("name")?.as_str()?;
         let hit = match &want {
             Some(w) => name == w,
-            None => name.ends_with(".deb.sha256"),
+            None => name.ends_with(fallback_ext),
         };
         if hit {
             if let Some(url) = a.get("browser_download_url")?.as_str() {
@@ -205,9 +216,15 @@ fn check_with_status(current: &str) -> CheckOutcome {
     };
     if release.deb_url.is_none() {
         let v = &release.version;
-        release.deb_url = Some(format!(
+        #[cfg(windows)]
+        let fallback_url = format!(
+            "https://gitee.com/{GITEE_REPO}/releases/download/v{v}/LitheScapeSetup-{v}.exe"
+        );
+        #[cfg(not(windows))]
+        let fallback_url = format!(
             "https://gitee.com/{GITEE_REPO}/releases/download/v{v}/lithescape_{v}_amd64.deb"
-        ));
+        );
+        release.deb_url = Some(fallback_url);
     }
     if release.sha256_url.is_none() {
         // 按约定拼 Gitee 标准路径；老 Release 未传校验文件时下载会 404，
@@ -287,40 +304,70 @@ fn parse_checksum(text: &str) -> Option<String> {
     }
 }
 
-/// 用系统 sha256sum 计算文件摘要；失败返回 None（校验会按「校验文件缺失」兼容放行）。
+/// 用系统工具计算文件摘要；失败返回 None（校验会按「校验文件缺失」兼容放行）。
+/// Linux 用 sha256sum，Windows 用 PowerShell Get-FileHash。
 fn file_sha256(path: &std::path::Path) -> Option<String> {
-    let out = Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    #[cfg(windows)]
+    {
+        let ps = format!(
+            "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash",
+            path.to_string_lossy().replace('\'', "''")
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_checksum(&String::from_utf8_lossy(&out.stdout))
     }
-    parse_checksum(&String::from_utf8_lossy(&out.stdout))
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("sha256sum").arg(path).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_checksum(&String::from_utf8_lossy(&out.stdout))
+    }
 }
 
-/// 缓存目录：~/.cache/lithescape/。与 config::home_dir 共用同一 HOME 回退规则，
-/// 不再硬编码开发者本机路径。
+/// 更新包下载目录：Linux 为 ~/.cache/lithescape/，
+/// Windows 为 %LOCALAPPDATA%\LitheScape\Updates\（与安装目录隔离，避免自覆盖）。
 fn cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let dir = crate::updater_win::updates_dir();
+    #[cfg(not(windows))]
     let dir = crate::config::home_dir().join(".cache/lithescape");
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
 
-/// 下载 deb 到缓存目录，返回本地路径。调用方只关心成功/失败，
+/// 下载安装包到缓存目录，返回本地路径。调用方只关心成功/失败，
 /// 进度无需上报，因此直接丢弃 curl 的 stderr。
 fn download(release: &Release) -> Result<PathBuf, String> {
-    let url = release
-        .deb_url
-        .as_ref()
-        .ok_or_else(|| "该版本没有提供 deb 下载地址".to_string())?;
+    let url = release.deb_url.as_ref().ok_or_else(|| {
+        #[cfg(windows)]
+        { "该版本没有提供安装包下载地址".to_string() }
+        #[cfg(not(windows))]
+        { "该版本没有提供 deb 下载地址".to_string() }
+    })?;
+    #[cfg(windows)]
+    let name = format!("LitheScapeSetup-{}.exe", release.version);
+    #[cfg(not(windows))]
     let name = format!("lithescape_{}_amd64.deb", release.version);
     let path = cache_dir()
         .ok_or_else(|| "无法创建缓存目录".to_string())?
         .join(name);
-    let tmp = path.with_extension("deb.part");
+    let tmp = PathBuf::from(format!("{}.part", path.to_string_lossy()));
 
     // 主地址失败时回退到 GitHub 标准地址；两端都失败才报错。
+    #[cfg(windows)]
+    let fallback = format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/v{}/LitheScapeSetup-{}.exe",
+        release.version, release.version
+    );
+    #[cfg(not(windows))]
     let fallback = format!(
         "https://github.com/{GITHUB_REPO}/releases/download/v{}/lithescape_{}_amd64.deb",
         release.version, release.version
@@ -361,10 +408,18 @@ fn download(release: &Release) -> Result<PathBuf, String> {
     if !ok {
         return Err("下载失败（网络不可达或下载地址失效）".into());
     }
-    let meta = fs::metadata(&tmp).map_err(|e| e.to_string())?;
-    if meta.len() < 500_000 {
+    #[cfg(windows)]
+    let size_ok = crate::updater_win::plausible_installer(&tmp);
+    #[cfg(not(windows))]
+    let size_ok = fs::metadata(&tmp).map(|m| m.len() >= 500_000).unwrap_or(false);
+    if !size_ok {
         let _ = fs::remove_file(&tmp);
-        return Err("下载文件过小，可能不是有效的 deb 包".into());
+        return Err({
+            #[cfg(windows)]
+            { "下载文件过小，可能不是有效的安装包".into() }
+            #[cfg(not(windows))]
+            { "下载文件过小，可能不是有效的 deb 包".into() }
+        });
     }
 
     // SHA256 校验：校验文件拿得到就必须匹配，不匹配删除并拒绝安装；
@@ -397,6 +452,7 @@ fn download(release: &Release) -> Result<PathBuf, String> {
 
 /// 安装结果。只有 dpkg 真正把新二进制装上才需要自动拉起新版；
 /// 交给系统安装器时 deb 尚未落地，重启只会启动旧版本，必须交给用户手动完成。
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallOutcome {
     Installed,
@@ -406,6 +462,7 @@ pub enum InstallOutcome {
 
 /// 安装前备份当前二进制到 ~/.cache/lithescape/rollback/。
 /// 读取 /usr/bin 是普通权限，写缓存目录也在用户可写区，无需提权。
+#[cfg(not(windows))]
 fn backup_binary() -> Option<PathBuf> {
     let target = PathBuf::from("/usr/bin/lithescape");
     let dir = cache_dir()?.join("rollback");
@@ -417,6 +474,7 @@ fn backup_binary() -> Option<PathBuf> {
 
 /// 安装失败后恢复旧二进制：用与安装相同的提权顺序写回 /usr/bin。
 /// 返回是否确实恢复成功，供提示文案区分。
+#[cfg(not(windows))]
 fn restore_binary(backup: &PathBuf) -> bool {
     let target = "/usr/bin/lithescape";
     for (prog, pre) in [("sudo", vec!["-n"]), ("pkexec", vec![])] {
@@ -436,6 +494,7 @@ fn restore_binary(backup: &PathBuf) -> bool {
 
 /// 安装 deb：依次尝试 sudo -n、pkexec、xdg-open。
 /// 本函数只在独立的 --apply-update 助手进程里调用，旧进程此时已退出。
+#[cfg(not(windows))]
 fn install(path: &PathBuf) -> (InstallOutcome, String) {
     let deb = path.to_string_lossy();
 
@@ -513,6 +572,7 @@ pub fn prepare_update(current: &str) -> (String, Option<PathBuf>) {
 }
 
 /// 读取系统已安装版本，供「等安装器装完再启动」的助手判断。
+#[cfg(not(windows))]
 pub fn installed_version() -> Option<String> {
     let out = Command::new("dpkg-query")
         .args(["-W", "-f=${Version}", "lithescape"])
@@ -531,6 +591,7 @@ pub fn installed_version() -> Option<String> {
 
 /// 供 --apply-update 助手进程调用：安装已下载的 deb。
 /// 返回 (通知文案, 安装结果)，由调用方决定立即启动还是等待安装器。
+#[cfg(not(windows))]
 pub fn apply_downloaded(path: &PathBuf) -> (String, InstallOutcome) {
     // 安装前先备份当前二进制；dpkg 就地覆盖失败时可能留下半安装状态，
     // 此时用备份把旧二进制写回，保证程序仍可运行。

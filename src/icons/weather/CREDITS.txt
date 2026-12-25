@@ -48,9 +48,10 @@ CC BY 4.0 正式文本：https://creativecommons.org/licenses/by/4.0/legalcode
 来源：腾讯天气网页图标，https://tianqi.qq.com/
       资源域名：mat1.gtimg.com（currentweather/{day|night}/{code}.png）
 性质：非开源美术资源，版权归腾讯所有，无开放授权条款
-使用方式：不随本程序分发；仅当用户主动选择「腾讯天气」时，按原始天气码
-          从腾讯 CDN 按需联网加载，缓存于 ~/.local/state/lithescape/wx_icons/；
-          断网或加载失败自动回退内嵌「轻格白描」。
+使用方式：不随本程序分发；程序初次运行时由用户状态目录后台从腾讯 CDN 一次性
+          缓存 42 个天气码 × 昼夜共 84 张图标（Linux ~/.local/state/lithescape/wx_icons/，
+          Windows %LOCALAPPDATA%\LitheScape\wx_icons），仅当用户选择「腾讯天气」
+          时调用，缺失时按需补齐；断网或加载失败自动回退内嵌「轻格白描」。
 说明：此处仅作来源与版权归属标注，不构成任何授权声明。
 
 附 2：「轻格白描」为本程序内置自绘图标，无第三方授权要求。
