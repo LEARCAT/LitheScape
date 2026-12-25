@@ -76,6 +76,17 @@ if [ -d "$SRC_ROOT/src/icons" ]; then
     chmod 644 deb/usr/share/lithescape/icons/*.png
 fi
 
+# 内置开源天气图标包（0.3.1）：6 套 × 14 张 + 署名与许可全文，随包安装。
+# 署名同时放到标准文档目录，便于用户查看与发行合规。
+if [ -d "$SRC_ROOT/src/icons/weather" ]; then
+    mkdir -p deb/usr/share/lithescape/icons/weather
+    cp -R "$SRC_ROOT"/src/icons/weather/. deb/usr/share/lithescape/icons/weather/
+    chmod -R a+rX deb/usr/share/lithescape/icons/weather
+    mkdir -p deb/usr/share/doc/lithescape
+    cp "$SRC_ROOT/src/icons/weather/CREDITS.txt" deb/usr/share/doc/lithescape/weather-icon-credits.txt
+    chmod 644 deb/usr/share/doc/lithescape/weather-icon-credits.txt
+fi
+
 # 同步 control 的版本号（保留其余字段不变）
 sed -i "s/^Version:.*/Version: $VERSION/" deb/DEBIAN/control
 

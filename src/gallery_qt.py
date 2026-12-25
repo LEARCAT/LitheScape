@@ -35,13 +35,13 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import (
     QPixmap, QImage, QColor, QDesktopServices, QIcon, QCursor, QPalette,
     QPainter, QPainterPath, QPen, QBrush, QFont, QFontMetrics, QFontMetricsF,
-    QLinearGradient,
+    QLinearGradient, QFontDatabase,
 )
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout,
     QScrollArea, QGraphicsDropShadowEffect, QComboBox, QFrame, QGridLayout,
     QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QSpacerItem,
-    QStyledItemDelegate, QFileDialog,
+    QStyledItemDelegate, QFileDialog, QDialog, QTextEdit,
 )
 from PyQt5.QtNetwork import QTcpServer, QHostAddress
 
@@ -1391,13 +1391,21 @@ _WX_PIXMAP_CACHE = {}
 _WX_SCALED_CACHE = {}
 
 
+# 腾讯天气图标（134×134）实测：各图标内容最长边约占画布 94%、中心 (0.5, 0.5)，
+# 即「逐张各自填满画布并居中」，而非整套统一缩放。所有其它来源都按同一口径
+# 逐张裁掉透明留白、等比缩放居中，切换任意来源时大小与位置均与腾讯一致。
+_WX_ICON_FILL = 0.94
+
+
 def _wx_pixmap(name):
-    """取缓存的透明 PNG QPixmap（懒解码，避免每次 paint 都 base64 解码）。"""
+    """取缓存的透明 PNG QPixmap（懒解码；按腾讯口径逐张缩放居中一次）。"""
     pm = _WX_PIXMAP_CACHE.get(name)
     if pm is None:
         raw = base64.b64decode(_WX_PNG_B64[name])
         pm = QPixmap()
         pm.loadFromData(raw, "PNG")
+        if not pm.isNull():
+            pm = _wx_fit_content(pm.toImage(), pm.width())
         _WX_PIXMAP_CACHE[name] = pm
     return pm
 
@@ -1418,24 +1426,316 @@ def _weather_icon_painter(painter, kind, cx, cy, size, color):
         _WX_SCALED_CACHE[ck] = scaled
     painter.drawPixmap(int(round(cx - target / 2.0)), int(round(cy - target / 2.0)), scaled)
 
+
+# 腾讯天气在线彩色图标（可选，不内置；按腾讯原始天气码 + 昼夜按需联网下载并缓存）。
+# 与 tianqi.qq.com 网页现用图标一致：currentweather/{day|night}/{原始码}.png，
+# 40 个天气码 × 昼夜共 80 张，透明 PNG，单张约 2~5KB。首次使用/未命中时
+# 先回退内嵌「轻格白描」图标，下载完成后自动重绘，全程不阻塞 GUI 线程。
+_WX_ONLINE_BASE = "https://mat1.gtimg.com/pingjs/ext2020/weather/pc/icon/currentweather"
+_WX_ONLINE_DIR = os.path.expanduser("~/.local/state/lithescape/wx_icons")
+# 内置开源天气图标包（随 deb 安装；署名见 /usr/share/doc/lithescape/weather-icon-credits.txt）
+_WX_PACK_DIR = "/usr/share/lithescape/icons/weather"
+_WX_PACK_SRC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", "weather")
+_WX_PACK_SOURCES = (
+    "meteocons_fill", "meteocons_flat", "meteocons_line", "meteocons_mono",
+    "qweather_fill", "weathericons",
+)
+# 与 Rust config.rs WEATHER_ICON_SOURCES 严格同序同名（gallery.rs 断言锁定）
+_WX_ICON_OPTS = [
+    ("builtin", "轻格白描"),
+    ("tencent", "腾讯天气"),
+    ("meteocons_fill", "Meteocons fill"),
+    ("meteocons_flat", "Meteocons flat"),
+    ("meteocons_line", "Meteocons line"),
+    ("meteocons_mono", "Meteocons mono"),
+    ("qweather_fill", "和风天气 · 填充"),
+    ("weathericons", "Weather Icons"),
+]
+# 彩色/原色套系用轻描边；白描与白色单色套系用与白色文字一致的黑色柔光
+_WX_SOFT_SHADOW_SOURCES = ("tencent", "meteocons_fill", "meteocons_flat", "meteocons_line")
+_WX_ICON_SOURCE = "builtin"          # builtin / tencent / _WX_PACK_SOURCES，默认 builtin
+_WX_ONLINE_CACHE = {}                # (period, code) -> QPixmap
+_WX_ONLINE_SCALED = {}               # (period, code, target) -> QPixmap
+_WX_PACK_CACHE = {}                  # (source, period, phenomenon) -> QPixmap
+_WX_PACK_SCALED = {}                 # (source, period, phenomenon, target) -> QPixmap
+_WX_ONLINE_FAIL = set()              # 下载失败的 (period, code)，本次进程内不再重试
+_WX_ONLINE_INFLIGHT = set()          # 正在下载的 (period, code)
+_WX_ICON_INSTANCES = []              # 所有 WeatherIcon 实例，切换来源/下载完成时统一重绘
+
+
+def _wx_period():
+    """按本地时间近似白天/夜间（与腾讯天气网页图标口径一致）。"""
+    return "day" if 6 <= datetime.now().hour < 18 else "night"
+
+
+class WxIconSignals(QObject):
+    """在线图标下载完成的信号载体（QRunnable 不是 QObject）。"""
+    loaded = pyqtSignal(str, bool)    # (key="day_01", ok)
+
+
+class WxIconLoadTask(QRunnable):
+    """后台下载腾讯在线图标到磁盘缓存，不碰 QPixmap（GUI 线程专属）。"""
+
+    def __init__(self, period, code, signals):
+        super().__init__()
+        self.period = period
+        self.code = code
+        self.signals = signals
+        self.setAutoDelete(True)
+
+    def run(self):
+        key = "%s_%s" % (self.period, self.code)
+        ok = False
+        try:
+            os.makedirs(_WX_ONLINE_DIR, exist_ok=True)
+            dest = os.path.join(_WX_ONLINE_DIR, key + ".png")
+            url = "%s/%s/%s.png" % (_WX_ONLINE_BASE, self.period, self.code)
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = r.read()
+            if len(data) < 100:
+                raise ValueError("empty icon")
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dest)
+            ok = True
+        except Exception:
+            pass
+        self.signals.loaded.emit(key, ok)
+
+
+_WX_ICON_SIGNALS = WxIconSignals()
+_WX_ICON_POOL = QThreadPool()
+_WX_ICON_POOL.setMaxThreadCount(4)
+
+
+def _wx_live_icons():
+    """清理已 deleteLater 的图标控件，避免七日行反复重建导致实例列表无限增长。"""
+    alive = []
+    for w in _WX_ICON_INSTANCES:
+        try:
+            w.objectName()   # 已销毁的 C++ 对象会抛 RuntimeError
+            alive.append(w)
+        except RuntimeError:
+            pass
+    _WX_ICON_INSTANCES[:] = alive
+    return alive
+
+
+def _wx_online_load_done(key, ok):
+    """后台下载结束（GUI 线程）：填入缓存并触发所有图标重绘。"""
+    if key:
+        try:
+            period, code = key.split("_", 1)
+            ck = (period, code)
+            if ok:
+                pm = QPixmap(os.path.join(_WX_ONLINE_DIR, key + ".png"))
+                if not pm.isNull():
+                    _WX_ONLINE_CACHE[ck] = pm
+                else:
+                    _WX_ONLINE_FAIL.add(ck)
+            else:
+                _WX_ONLINE_FAIL.add(ck)
+            _WX_ONLINE_INFLIGHT.discard(ck)
+        except Exception:
+            pass
+    for w in _wx_live_icons():
+        try:
+            w.update()
+        except Exception:
+            pass
+
+
+_WX_ICON_SIGNALS.loaded.connect(_wx_online_load_done)
+
+
+def _wx_norm_code(raw_code):
+    """把腾讯原始天气码规范为两位串（如 "7" → "07"），非法码返回空串。"""
+    code = str(raw_code or "").strip()
+    return "%02d" % int(code) if code.isdigit() else ""
+
+
+def _wx_online_pixmap(raw_code):
+    """按腾讯原始码取在线图标；未就绪则触发异步下载，返回 None 时回退内嵌白描。"""
+    code = _wx_norm_code(raw_code)
+    if not code:
+        return None
+    period = _wx_period()
+    ck = (period, code)
+    pm = _WX_ONLINE_CACHE.get(ck)
+    if pm is not None:
+        return pm
+    if ck in _WX_ONLINE_FAIL or ck in _WX_ONLINE_INFLIGHT:
+        return None
+    try:
+        path = os.path.join(_WX_ONLINE_DIR, "%s_%s.png" % ck)
+        if os.path.isfile(path):
+            pm = QPixmap(path)
+            if not pm.isNull():
+                _WX_ONLINE_CACHE[ck] = pm
+                return pm
+    except Exception:
+        pass
+    _WX_ONLINE_INFLIGHT.add(ck)
+    _WX_ICON_POOL.start(WxIconLoadTask(period, code, _WX_ICON_SIGNALS))
+    return None
+
+
+def _wx_phenomenon(desc="", kind="cloud"):
+    """把天气描述归一为 7 类现象（clear/partly-cloudy/cloudy/rain/thunder/snow/fog），
+    供内置开源图标包按统一现象名取图。腾讯主源始终带中文 desc，按名字判断最可靠；
+    无 desc 时按 4 类 kind 兜底。"""
+    d = str(desc or "")
+    if d:
+        if "雷" in d:
+            return "thunder"
+        if "雪" in d or "冰雹" in d or "霰" in d:
+            return "snow"
+        if "雨" in d:
+            return "rain"
+        if any(k in d for k in ("雾", "霾", "沙", "尘")):
+            return "fog"
+        if "阴" in d:
+            return "cloudy"
+        if any(k in d for k in ("多云", "少云", "晴间", "间多云")):
+            return "partly-cloudy"
+        if "晴" in d:
+            return "clear"
+        if "云" in d:
+            return "cloudy"
+    return {"rain": "rain", "snow": "snow", "fog": "fog"}.get(kind, "cloudy")
+
+
+def _wx_pack_base():
+    """内置图标包目录：优先系统安装位置，开发期回退到源码目录。"""
+    return _WX_PACK_DIR if os.path.isdir(_WX_PACK_DIR) else _WX_PACK_SRC_DIR
+
+
+def _wx_alpha_bbox(qimg):
+    """返回 QImage 的非透明像素包围盒 (x0,y0,x1,y1)；全透明返回 None。"""
+    im = qimg.convertToFormat(QImage.Format_Alpha8)
+    w, h, bpl = im.width(), im.height(), im.bytesPerLine()
+    ptr = im.constBits()
+    ptr.setsize(bpl * h)
+    data = bytes(ptr)
+    x0, y0, x1, y1 = w, h, 0, 0
+    for y in range(h):
+        row = data[y * bpl:y * bpl + w]
+        left = len(row) - len(row.lstrip(b"\x00"))
+        if left == w:
+            continue
+        right = len(row.rstrip(b"\x00"))
+        x0 = min(x0, left)
+        x1 = max(x1, right)
+        y0 = min(y0, y)
+        y1 = max(y1, y + 1)
+    return (x0, y0, x1, y1) if x1 > x0 else None
+
+
+def _wx_fit_content(src_img, side=None, fill=_WX_ICON_FILL):
+    """按单张图标的非透明内容包围盒等比缩放并居中，对齐腾讯天气图标口径。
+
+    腾讯图标逐张把内容铺满画布（最长边约占 94%、中心 (0.5, 0.5)），
+    因此这里对每张图标单独裁掉留白、按最长边缩放到 side*fill 并居中，
+    不逐张拉伸变形；内置白描与 6 套开源包共用本函数，保证与腾讯大小/位置一致。
+    """
+    if src_img.isNull():
+        return None
+    side = side or max(src_img.width(), src_img.height())
+    box = _wx_alpha_bbox(src_img)
+    if not box:
+        return QPixmap.fromImage(src_img)
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    scale = (side * fill) / float(max(w, h))
+    tw, th = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    dx, dy = (side - tw) // 2, (side - th) // 2
+    out = QImage(side, side, QImage.Format_ARGB32)
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    p.drawImage(QRect(dx, dy, tw, th), src_img, QRect(x0, y0, w, h))
+    p.end()
+    return QPixmap.fromImage(out)
+
+
+def _wx_pack_pixmap(source, raw_code="", desc="", kind="cloud", period=None):
+    """按来源 + 昼夜 + 天气现象取内置开源图标；找不到返回 None 回退轻格白描。"""
+    if source not in _WX_PACK_SOURCES:
+        return None
+    per = period if period in ("day", "night") else _wx_period()
+    phenom = _wx_phenomenon(desc, kind)
+    ck = (source, per, phenom)
+    if ck in _WX_PACK_CACHE:
+        pm = _WX_PACK_CACHE[ck]
+        return pm if pm is not None and not pm.isNull() else None
+    path = os.path.join(_wx_pack_base(), source, "%s_%s.png" % (per, phenom))
+    pm = None
+    if os.path.isfile(path):
+        img = QImage(path)
+        if not img.isNull():
+            pm = _wx_fit_content(img, max(img.width(), img.height()))
+    _WX_PACK_CACHE[ck] = pm
+    return pm
+
+
+def set_wx_icon_source(source):
+    """切换全局天气图标来源（builtin / tencent / 6 套内置开源包），即时刷新所有图标。"""
+    global _WX_ICON_SOURCE
+    src = source if (source == "builtin" or source == "tencent"
+                     or source in _WX_PACK_SOURCES) else "builtin"
+    if src == _WX_ICON_SOURCE:
+        return
+    _WX_ICON_SOURCE = src
+    for w in _wx_live_icons():
+        try:
+            w._apply_shadow()
+            w.update()
+        except Exception:
+            pass
+
+
 class WeatherIcon(QLabel):
-    """天气图标：内嵌高分辨率 PNG 绘制，白色，无 QtSvg 依赖。"""
-    def __init__(self, kind="sun", size=46, parent=None):
+    """天气图标：内嵌「轻格白描」为默认，另可选腾讯在线图标与 6 套内置开源图标包。
+
+    所有来源都走 QPixmap 绘制，无 QtSvg 依赖；腾讯模式按原始天气码与昼夜从
+    腾讯 CDN 异步加载，开源包按「天气现象 × 昼夜」从随包 PNG 读取，
+    未就绪或取图失败自动回退内嵌白描，并加柔光描边保证浅色壁纸可读性。
+    """
+    def __init__(self, kind="sun", size=46, parent=None, raw_code="",
+                 desc="", period=None):
         super().__init__(parent)
         self.kind = kind
+        self.raw_code = str(raw_code or "")
+        self.desc = str(desc or "")
+        self.period = period
         self.isize = size
         self.setFixedSize(size, size)
-        # 与白色文字一致的黑色柔光描边：图标原本是纯白线条，浅色壁纸上
-        # 会和文字脱节、显得发飘。参数同 _white（offset 0,1 / blur 4）。
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        eff = QGraphicsDropShadowEffect(self)
-        eff.setColor(QColor(0, 0, 0, 200))
-        eff.setOffset(0, 1)
-        eff.setBlurRadius(4)
-        self.setGraphicsEffect(eff)
+        self.eff = QGraphicsDropShadowEffect(self)
+        self._apply_shadow()
+        self.setGraphicsEffect(self.eff)
+        _WX_ICON_INSTANCES.append(self)
+        if len(_WX_ICON_INSTANCES) > 80:
+            _wx_live_icons()
 
-    def set_kind(self, kind):
+    def _apply_shadow(self):
+        # 白色线条（内嵌白描 / 白色单色开源包）需要与白色文字一致的黑色柔光
+        # （offset 0,1 / blur 4）；彩色图标自带明暗层次，只加一层很轻描边折中。
+        soft = _WX_ICON_SOURCE in _WX_SOFT_SHADOW_SOURCES
+        self.eff.setColor(QColor(0, 0, 0, 110 if soft else 200))
+        self.eff.setOffset(0, 1)
+        self.eff.setBlurRadius(2 if soft else 4)
+
+    def set_kind(self, kind, raw_code=None, desc=None, period=None):
         self.kind = kind
+        if raw_code is not None:
+            self.raw_code = str(raw_code or "")
+        if desc is not None:
+            self.desc = str(desc or "")
+        if period is not None:
+            self.period = period
         self.update()
 
     def set_size(self, size):
@@ -1444,8 +1744,32 @@ class WeatherIcon(QLabel):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        _weather_icon_painter(p, self.kind, self.width()/2.0, self.height()/2.0,
-                              self.isize, "#ffffff")
+        target = max(1, int(round(self.isize)))
+        pm = None
+        src = _WX_ICON_SOURCE
+        if src == "tencent":
+            pm = _wx_online_pixmap(self.raw_code)
+            ck = (src, _wx_norm_code(self.raw_code), _wx_period(), target)
+            scaled_cache = _WX_ONLINE_SCALED
+        elif src in _WX_PACK_SOURCES:
+            pm = _wx_pack_pixmap(src, self.raw_code, self.desc, self.kind, self.period)
+            per = self.period if self.period in ("day", "night") else _wx_period()
+            ck = (src, per, _wx_phenomenon(self.desc, self.kind), target)
+            scaled_cache = _WX_PACK_SCALED
+        else:
+            ck, scaled_cache = None, None
+        if pm is not None and not pm.isNull():
+            scaled = scaled_cache.get(ck)
+            if scaled is None:
+                scaled = pm.scaled(target, target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                if len(scaled_cache) > 64:
+                    scaled_cache.clear()
+                scaled_cache[ck] = scaled
+            p.drawPixmap(int(round(self.width()/2.0 - scaled.width()/2.0)),
+                         int(round(self.height()/2.0 - scaled.height()/2.0)), scaled)
+        else:
+            _weather_icon_painter(p, self.kind, self.width()/2.0, self.height()/2.0,
+                                  self.isize, "#ffffff")
         p.end()
 
 
@@ -1467,7 +1791,8 @@ class WeatherHourCell(QWidget):
     均匀铺满日期列与高低温列之间的空白，体现这一天的天气变化趋势。
     卡片宽度与行高不变；时段数按卡片宽度取（宽卡 3 个、窄卡 2 个）。
     """
-    def __init__(self, slot_name, kind, temp, small=False, parent=None):
+    def __init__(self, slot_name, kind, temp, small=False, parent=None, raw_code="",
+                 desc="", period=None):
         super().__init__(parent)
         self.setFixedHeight(30)
         lay = QHBoxLayout(self)
@@ -1480,7 +1805,8 @@ class WeatherHourCell(QWidget):
         # 0.2.98「同类型左对齐」：时段名/温度都左对齐，格子被拉伸时内容贴左，
         # 同一列（早/午/晚）在各行的墨迹左边缘才不会随文字宽度漂移。
         slot.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        icon = WeatherIcon(kind, 11 if small else 13)
+        icon = WeatherIcon(kind, 11 if small else 13, raw_code=raw_code,
+                           desc=desc, period=period)
         temp_lab = QLabel("%d°" % round(temp or 0))
         temp_lab.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         for w in (slot, temp_lab):
@@ -1495,7 +1821,8 @@ class WeatherHourCell(QWidget):
 class WeatherDayRow(QWidget):
     """七天预报里的一行：可点击跳腾讯天气。"""
     def __init__(self, label, date_str, kind, hi, lo, on_click, hour=None,
-                 slots=None, small=False, parent=None):
+                 slots=None, small=False, parent=None, raw_code="",
+                 desc="", period=None):
         super().__init__(parent)
         self.setFixedHeight(30)
         self.setCursor(QCursor(Qt.PointingHandCursor))
@@ -1514,7 +1841,8 @@ class WeatherDayRow(QWidget):
         # 0.2.98「同类型左对齐」：日期列同样左对齐，避免日期文字在格内居中
         # 造成同一列左右漂移。
         dt.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        icon = WeatherIcon(kind, 16 if small else 18)
+        icon = WeatherIcon(kind, 16 if small else 18, raw_code=raw_code,
+                           desc=desc, period=period)
         temp = QLabel("%d°/%d°" % (round(hi), round(lo)))
         # 高低温列改为左对齐：原来 AlignRight 让 12°/8° 与 15°/7° 左边缘错开。
         temp.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -1550,7 +1878,10 @@ class WeatherDayRow(QWidget):
             for h in cells:
                 if not isinstance(h, (tuple, list)) or len(h) < 3:
                     continue
-                cell = WeatherHourCell(h[0], h[1], h[2], small=small)
+                cell = WeatherHourCell(h[0], h[1], h[2], small=small,
+                                       raw_code=h[3] if len(h) > 3 else "",
+                                       desc=h[4] if len(h) > 4 else "",
+                                       period=h[5] if len(h) > 5 else None)
                 cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                 cell.setCursor(QCursor(Qt.PointingHandCursor))
                 cell.mouseReleaseEvent = lambda e: self._on_click()
@@ -2084,6 +2415,9 @@ class WeatherOverlay(QWidget):
         basic_same = bool(old) and all(old.get(k) == cfg.get(k) for k in basic_keys)
         want_visible = bool(cfg.get("enabled", True))
         self.cfg = cfg
+        # 天气图标来源（轻格白描 / 腾讯天气 / 6 套内置开源包）是纯图标样式变更，不重建浮层，
+        # 即时刷新三卡与七日/时段所有图标；开机首次读取也在这里生效。
+        set_wx_icon_source(cfg.get("icon_source", "builtin"))
         # 即使走短路，也要把 size/position 同步到实例字段：风格切换时
         # apply_style 可能改了快照里的 size 而 basic_keys 恰好未变，
         # 旧实现只调 _apply_geometry() 不改 size_mode，浮层按旧尺寸渲染。
@@ -2506,10 +2840,12 @@ class WeatherOverlay(QWidget):
             return max(1, int(round(v * k)))
 
         # 右对齐三行统一预留描边余量：_white 挂的 QGraphicsDropShadowEffect
-        # 会把绘制裁到 label 自身矩形，文字贴右缘时末位数字右侧会被平切
-        # （用户 2026-12-24 反馈「最后一位 1 被右边裁掉」）。给三行都加
-        # 同样的 setContentsMargins 右余量 + 钉宽，使文字可见右缘仍严格齐平、不裁字。
-        pad = px(6)
+        # 会把绘制裁到 label 自身矩形，文字贴右缘时末位数字右侧会被平切。
+        # QLabel 右对齐时墨迹右缘精确落在「label 右缘 - pad」（Qt 已按墨迹
+        # 对齐，与字体 boundingRect 溢出无关），故三行共用同一个 pad 即严格
+        # 齐平；pad 只需覆盖阴影 blurRadius(4) + 实机 CJK 字体偏宽余量。
+        # 不扣 stack 边距、不整体移动卡片，统一算法对新字体自动适用。
+        pad = max(px(6), 14)
         self._almanac_right_pad = pad
         m = (px(11), px(10), px(13), px(10))
         self.stack.setContentsMargins(*m)
@@ -2544,7 +2880,7 @@ class WeatherOverlay(QWidget):
         self.g_wx_row.setFixedHeight(wx_h)
         fm_t = QFontMetricsF(f_time)
         tw = max(1, int(round(max(fm_t.width("88:88"),
-                                  fm_t.width(self.g_time.text()) + px(6))))) + pad
+                                  fm_t.width(self.g_time.text()) + pad)))) + pad
         # 竖排三行：时间占位高度按「数字墨迹高度 + 少量呼吸」定，不用完整
         # 字体行框（如 default 80px 行框 117px、墨迹仅 59px，行框会向下
         # 多顶出 ~29px 空白，加上行间距后时间→日期视觉间距过大，实测踩坑）。
@@ -3004,13 +3340,18 @@ class WeatherOverlay(QWidget):
                     best_diff, best = diff, h
             if best is not None and best_diff <= 4:
                 kind = self._wx_kind(best.get("code", 0), best.get("desc", ""))
+                raw_code = best.get("raw_code", "")
+                desc = best.get("desc", "")
                 temp = best.get("temp", 0)
             else:
                 kind = base_kind
+                raw_code = d.get("raw_code", "")
+                desc = d.get("desc", "")
                 # 早/晚偏凉、午间接近高温，用高低温插出「当天变化」的温度趋势。
                 temp = lo + (hi - lo) * (0.35 if target == 8 else
                                          0.95 if target == 14 else 0.5)
-            slots.append((name, kind, temp))
+            per = "night" if (target < 6 or target >= 18) else "day"
+            slots.append((name, kind, temp, raw_code, desc, per))
         return slots
 
     def _wx_kind(self, code, desc=""):
@@ -3066,11 +3407,15 @@ class WeatherOverlay(QWidget):
         # 预警行重建后无条件重排一次（仅预警时触发，开销可忽略），彻底消除该竞态。
         if getattr(self, "_alerts", None):
             self._apply_geometry()
-        # 顶部图标跟随「今天」的日报码，与七日列表今天这一行始终一致。
-        # 原先用实时 code + is_day，夜间会出现月亮而列表显示雨云，用户看着像两个天气。
-        top_code = days[0].get("code", code) if days else code
-        top_desc = days[0].get("desc", "") if days else self.snap.get("desc", "")
-        self.wx_icon.set_kind(self._wx_kind(top_code, top_desc))
+        # 三种卡片顶部图标统一跟随实时实况（observe），与腾讯天气网页的实时状态一致。
+        # 0.2.94 曾改为跟随「今天」日报码，理由是「夜间月亮 vs 列表雨云」；但 _wx_kind
+        # 早已不区分昼夜（只按天气现象选 cloud/rain/snow/fog），该冲突不再存在。
+        # 实况与白天预报不同时（如实时下雨、今日预报多云），旧口径会让卡片停在日报
+        # 天气、与网页实时图标不符；这里三种风格共用同一个 live_kind，杜绝口径漂移。
+        live_desc = self.snap.get("desc", "")
+        live_kind = self._wx_kind(code, live_desc)
+        live_raw = self.snap.get("raw_code", "")
+        self.wx_icon.set_kind(live_kind, live_raw, live_desc)
         self.lbl_temp.setText("%d°" % round(self.snap.get("temp", 0)))
         if days:
             hi, lo = days[0].get("max", 0), days[0].get("min", 0)
@@ -3078,9 +3423,9 @@ class WeatherOverlay(QWidget):
         else:
             self.lbl_range.setText("")
         # 新风格面板的天气行同步（图标/天气描述/温度/温度范围）。
-        self.m3_icon.set_kind(self._wx_kind(top_code, top_desc))
+        self.m3_icon.set_kind(live_kind, live_raw, live_desc)
         self._sync_alt_panels()
-        self.g_icon.set_kind(self._wx_kind(top_code, top_desc))
+        self.g_icon.set_kind(live_kind, live_raw, live_desc)
         self._sync_almanac_panels()
         # 七天数据没变就别重建行。切大小卡/位置都要走 reload_cfg → _load_weather，
         # 反复 deleteLater + 新建 7 行是切换卡顿的来源之一。
@@ -3116,7 +3461,9 @@ class WeatherOverlay(QWidget):
                     d.get("max", 0), d.get("min", 0),
                     lambda: self._open_tencent(), slots=slots,
                     small=(self.size_mode == "small" or
-                           str(cfg.get("size", "")) == "small"))
+                           str(cfg.get("size", "")) == "small"),
+                    raw_code=d.get("raw_code", ""),
+                    desc=d.get("desc", ""), period="day")
                 self.week_lay.addWidget(row)
                 self._rows.append(row)
             # 0.2.98「同类型左对齐」：日期列与右侧高低温列取全周最大宽度钉住，
@@ -3599,20 +3946,87 @@ class SettingsAbout(QWidget):
             "&nbsp;&nbsp;GitHub：<a href=\"https://github.com/learcat/lithescape\" %s>"
             "github.com/learcat/lithescape</a><br>"
             "许可证：GPL-3.0-or-later<br>"
+            "天气图标署名：<a href=\"credits://weather-icons\" %s>"
+            "Meteocons / 和风天气 / Weather Icons</a><br>"
             "本程序基于 Rust、Qt 开发。<br>"
             "开源免费，欢迎自由使用、学习与分发。<br>"
             "本软件不提供任何担保，使用风险由使用者自行承担。" %
-            (self._ver, link, link, link))
+            (self._ver, link, link, link, link))
 
     def set_icon(self, name):
         # 关于卡片通栏，不占图标位（分组循环统一调用）。
         pass
 
     def _on_link(self, url):
+        if str(url).startswith("credits://"):
+            self._show_credits()
+            return
         try:
             QDesktopServices.openUrl(QUrl(url))
         except Exception:
             _write_exception("_on_link")
+
+    def _show_credits(self):
+        """直接展开全文的署名与许可弹窗（与 deb 内文档同源，无需点 Show Details）。"""
+        text = ""
+        for p in ("/usr/share/doc/lithescape/weather-icon-credits.txt",
+                  os.path.join(_WX_PACK_SRC_DIR, "CREDITS.txt")):
+            try:
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8") as f:
+                        text = f.read()
+                    break
+            except Exception:
+                pass
+        if not text:
+            text = "未找到天气图标署名文件（/usr/share/doc/lithescape/weather-icon-credits.txt）。"
+
+        c = getattr(self, "c", LIGHT)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("天气图标署名与许可")
+        dlg.setStyleSheet("""
+            QDialog { background:%(bg)s; color:%(text)s; }
+            QLabel#credits_title { color:%(text)s; font-size:14px; font-weight:600; }
+            QTextEdit#credits_body {
+                background:%(surface)s; color:%(text)s;
+                border:1px solid %(border)s; border-radius:8px; padding:10px;
+            }
+            QPushButton#credits_close {
+                background:%(btn)s; color:%(text)s;
+                border:1px solid %(border)s; border-radius:6px;
+                padding:6px 24px; font-size:12px;
+            }
+            QPushButton#credits_close:hover { background:%(btn_hover)s; }
+        """ % c)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        title = QLabel("天气图标署名与许可说明", dlg)
+        title.setObjectName("credits_title")
+        lay.addWidget(title)
+
+        view = QTextEdit(dlg)
+        view.setObjectName("credits_body")
+        view.setReadOnly(True)
+        view.setLineWrapMode(QTextEdit.NoWrap)
+        view.setPlainText(text)
+        f = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        f.setPointSize(10)
+        view.setFont(f)
+        lay.addWidget(view, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        close_btn = QPushButton("关闭", dlg)
+        close_btn.setObjectName("credits_close")
+        close_btn.clicked.connect(dlg.accept)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+
+        scr = QApplication.primaryScreen().availableGeometry()
+        dlg.resize(min(900, max(680, int(scr.width() * 0.58))),
+                   min(700, max(500, int(scr.height() * 0.72))))
+        dlg.exec_()
 
     def apply_colors(self, c):
         self.setStyleSheet(
@@ -4217,7 +4631,15 @@ class RoundedCombo(QComboBox):
         row_h = max([self._popup.inner.sizeHintForRow(i) for i in range(self.count())] + [0])
         if row_h < 20:
             row_h = 26
-        self._popup.setFixedSize(max(self.width(), 96), row_h * self.count() + 10)
+        # 弹层宽度贴合最长选项文字（而非固定 180px）：选项名长短不一
+        # （「轻格白描」到「Meteocons mono」），按实际字宽 + 左右内边距取宽。
+        # +44：item 左右各 8px padding + 弹层左右各 4px 边距 + 实机 CJK 字体
+        # 比离屏略宽的余量，避免「和风天气 · 填充」「Meteocons mono」被裁。
+        fm = QFontMetricsF(self._popup.inner.font())
+        text_w = max([fm.width(self._popup.inner.item(i).text())
+                      for i in range(self.count())] + [0])
+        popup_w = max(self.width(), int(math.ceil(text_w)) + 44)
+        self._popup.setFixedSize(popup_w, row_h * self.count() + 10)
         pos = self.mapToGlobal(QPoint(0, self.height() + 3))
         x = _clamp_popup_x(pos.x(), self._popup.width(), self)
         screen = QApplication.desktop().availableGeometry(self)
@@ -5293,6 +5715,15 @@ class Gallery(QWidget):
         self.set_weather = SettingsToggle(
             "时钟天气", "桌面壁纸显示时间及天气", wx.get("enabled", True), c)
         self.set_weather.toggled.connect(self._on_weather_toggle)
+        # 天气图标：默认「轻格白描」（内嵌白色线描），可选「腾讯天气」（在线彩色图标，
+        # 不内置）及 6 套内置开源图标包（署名见「关于」板块）。全局字段，不进风格快照。
+        icon_opts = _WX_ICON_OPTS
+        cur_icon = wx.get("icon_source", "builtin") or "builtin"
+        if cur_icon not in {k for k, _ in icon_opts}:
+            cur_icon = "builtin"
+        self.set_icon_source = SettingsComboRow(
+            "天气图标", "白描 / 开源图标 / 腾讯天气", icon_opts, cur_icon, c)
+        self.set_icon_source.changed.connect(self._on_icon_source_change)
         # 0.2.97：文案改成「隐藏**」并反相——开关开=隐藏，配置 show_* 存 false。
         self.set_show_date = SettingsToggle(
             "隐藏日期", "隐藏天气卡片的日期和农历", not wx.get("show_date", True), c)
@@ -5388,6 +5819,7 @@ class Gallery(QWidget):
             ]),
             ("时钟天气", [
                 (self.set_weather, "set_weather"),
+                (self.set_icon_source, "set_showweather"),
                 (self.set_style, "set_style"),
                 (self.set_size, "set_size"),
                 (self.set_pos, "set_position"),
@@ -5590,6 +6022,20 @@ class Gallery(QWidget):
             pass
         self._sync_weather_settings_visibility()
 
+    def _on_icon_source_change(self, val):
+        """天气图标来源：轻格白描 / 腾讯在线 / 6 套内置开源包，即时生效。"""
+        self._settings_busy_until = time.time() + 20
+        try:
+            http_json("/weathercfg/set?icon_source=" + val)
+        except Exception:
+            pass
+        if getattr(self, "_wx_cfg", None) is not None:
+            self._wx_cfg["icon_source"] = val
+        # 不依赖后端回发命令：立刻切换全局图标来源并刷新所有已创建图标。
+        set_wx_icon_source(val)
+        label = dict(_WX_ICON_OPTS).get(val, val)
+        self.toast("已切换为「%s」图标" % label)
+
     def _on_show_date_toggle(self, on):
         """开关开=隐藏日期；后端 show_date 存反相值（false=隐藏）。"""
         self._settings_busy_until = time.time() + 20
@@ -5635,7 +6081,8 @@ class Gallery(QWidget):
         """
         on = getattr(self, "set_weather", None) is not None and self.set_weather.on
         for w in (self.set_show_date, self.set_show_weather,
-                  self.set_show_alerts, self.set_style, self.set_size, self.set_pos,
+                  self.set_show_alerts, self.set_icon_source,
+                  self.set_style, self.set_size, self.set_pos,
                   self.set_time_font, self.set_font_scale,
                   self.set_font_pos, self.set_city):
             w.setVisible(on)
@@ -5701,6 +6148,9 @@ class Gallery(QWidget):
         set_val(self.set_style, wx.get("style", "classic")
                 if wx.get("style", "classic") in ("classic", "minimal", "almanac")
                 else "classic")
+        set_val(self.set_icon_source, wx.get("icon_source", "builtin")
+                if wx.get("icon_source", "builtin") in dict(_WX_ICON_OPTS)
+                else "builtin")
         set_val(self.set_size, wx.get("size", "big"))
         set_val(self.set_pos, wx.get("position", "top-right"))
         set_val(self.set_time_font, key)

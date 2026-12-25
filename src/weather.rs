@@ -38,6 +38,9 @@ pub struct DayForecast {
     pub date: String,
     /// 天气码：腾讯码或 Open-Meteo WMO 码（由 source 区分）
     pub code: i32,
+    /// 腾讯原始天气码（如 "00"/"01"/"07"），用于在线图标精确匹配；Open-Meteo 源为空
+    #[serde(default)]
+    pub raw_code: String,
     /// 中文天气名（腾讯源有，如"晴"/"多云"/"小雨"；Open-Meteo 源为空）
     #[serde(default)]
     pub desc: String,
@@ -54,6 +57,9 @@ pub struct HourForecast {
     pub temp: f64,
     /// 天气码：腾讯码或 Open-Meteo WMO 码（由 source 区分）
     pub code: i32,
+    /// 腾讯原始天气码（如 "00"/"01"/"07"），用于在线图标精确匹配；Open-Meteo 源为空
+    #[serde(default)]
+    pub raw_code: String,
     /// 中文天气名（腾讯源有；Open-Meteo 源为空）
     #[serde(default)]
     pub desc: String,
@@ -86,6 +92,9 @@ pub struct WeatherSnapshot {
     pub admin: String,
     pub temp: f64,
     pub code: i32,
+    /// 腾讯实况原始天气码（如 "00"/"01"/"07"），用于在线图标精确匹配；Open-Meteo 源为空
+    #[serde(default)]
+    pub raw_code: String,
     /// 中文天气名（腾讯实况，如"晴"；前端据此选图标更可靠）
     #[serde(default)]
     pub desc: String,
@@ -376,6 +385,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
         days.push(DayForecast {
             date: d.time.clone(),
             code: tencent_code(&d.day_weather_code),
+            raw_code: d.day_weather_code.clone(),
             desc: d.day_weather.clone(),
             max: d.max_degree.parse::<f64>().unwrap_or(0.0),
             min: d.min_degree.parse::<f64>().unwrap_or(0.0),
@@ -400,6 +410,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
             time: h.update_time.clone(),
             temp: h.degree.parse::<f64>().unwrap_or(0.0),
             code: tencent_code(&h.weather_code),
+            raw_code: h.weather_code.clone(),
             desc: h.weather.clone(),
         })
         .collect();
@@ -411,6 +422,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
                 time: h.update_time.clone(),
                 temp: h.degree.parse::<f64>().unwrap_or(0.0),
                 code: tencent_code(&h.weather_code),
+                raw_code: h.weather_code.clone(),
                 desc: h.weather.clone(),
             })
             .collect();
@@ -435,6 +447,7 @@ fn fetch_tencent(city: &str, admin: &str) -> Option<WeatherSnapshot> {
         admin: admin.to_string(),
         temp,
         code: tencent_code(&obs.weather_code),
+        raw_code: obs.weather_code.clone(),
         desc: obs.weather,
         days,
         hours,
@@ -464,6 +477,7 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
         .map(|i| DayForecast {
             date: data.daily.time[i].clone(),
             code: *data.daily.weather_code.get(i).unwrap_or(&0),
+            raw_code: String::new(),
             desc: String::new(),
             max: *data.daily.temperature_2m_max.get(i).unwrap_or(&0.0),
             min: *data.daily.temperature_2m_min.get(i).unwrap_or(&0.0),
@@ -485,6 +499,7 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
                     time: t.clone(),
                     temp: h.temperature_2m.get(i).copied().unwrap_or(0.0),
                     code: h.weather_code.get(i).copied().unwrap_or(0),
+                    raw_code: String::new(),
                     desc: String::new(),
                 })
                 .collect()
@@ -495,6 +510,7 @@ fn fetch_open_meteo(lat: f64, lon: f64, city: &str, admin: &str) -> Option<Weath
         admin: admin.to_string(),
         temp: data.current.temperature_2m,
         code: data.current.weather_code,
+        raw_code: String::new(),
         desc: String::new(),
         days,
         hours,

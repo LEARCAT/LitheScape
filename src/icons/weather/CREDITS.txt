@@ -1,0 +1,56 @@
+轻格壁纸（LitheScape）内置开源天气图标 · 署名与许可说明
+============================================================
+
+本目录内的天气图标来自以下开源项目，按「天气现象 × 昼夜」各选取 14 个
+图标，由原始 SVG 静态导出为 128×128 透明 PNG，并按程序内部统一现象名重命名。
+单色套系（qweather_fill、meteocons_mono、weathericons）将 currentColor / 默认
+填充色改为纯白 #ffffff，以适配桌面浅色壁纸与白色文字；彩色套系保留原色。
+程序运行时另加一层很轻的黑色柔光描边增强可读性。
+
+------------------------------------------------------------
+1. Meteocons（meteocons_fill / meteocons_flat / meteocons_line / meteocons_mono）
+------------------------------------------------------------
+作者 / 版权：Bas Milius，Copyright (c) 2020-present Bas Milius
+授权：MIT License（可自由使用、修改、分发，须保留版权与许可声明）
+项目主页：https://meteocons.com/
+源码仓库：https://github.com/basmilius/weather-icons
+图标包：https://www.npmjs.com/package/@meteocons/svg-static
+许可全文：LICENSES/Meteocons-MIT.txt
+本程序修改：由静态 SVG 转为 128×128 PNG；mono 套着白色；仅选取 14 个现象并重命名。
+
+------------------------------------------------------------
+2. 和风天气图标 QWeather Icons（qweather_fill）
+------------------------------------------------------------
+版权所有：© QWeather 和风天气
+授权：项目源码 MIT License；图标设计 Creative Commons Attribution 4.0
+      International（CC BY 4.0，署名 4.0 国际，允许修改与分发，须署名并注明修改）
+项目主页：https://icons.qweather.com/
+源码仓库：https://github.com/qwd/Icons
+许可全文：LICENSES/QWeather-MIT.txt、LICENSES/CC-BY-4.0.txt
+CC BY 4.0 正式文本：https://creativecommons.org/licenses/by/4.0/legalcode
+本程序修改：将 currentColor 着白色后由 SVG 转为 128×128 PNG，仅选取 14 个现象并重命名。
+署名：天气图标「和风天气 · 填充」© QWeather 和风天气，采用 CC BY 4.0 许可，已作白色化与格式转换。
+
+------------------------------------------------------------
+3. Weather Icons（weathericons）
+------------------------------------------------------------
+作者 / 版权：图标设计原作 Lukas Bischoff（Artill）；v1.1 起图标艺术及 HTML/CSS 由
+            Erik Flowers 创作，Copyright (c) 2012-2019 Lukas Bischoff and Erik Flowers
+授权：图标 SIL Open Font License 1.1（OFL-1.1）；代码 MIT；文档 CC BY 3.0
+项目主页：https://weathericons.io/
+源码仓库：https://github.com/erikflowers/weather-icons
+许可全文：LICENSES/WeatherIcons-OFL-1.1.txt
+本程序修改：将 SVG 着白色后转为 128×128 PNG，仅选取 14 个现象并重命名。
+
+------------------------------------------------------------
+------------------------------------------------------------
+附 1：腾讯天气图标（设置项「腾讯天气」，非开源资源）
+来源：腾讯天气网页图标，https://tianqi.qq.com/
+      资源域名：mat1.gtimg.com（currentweather/{day|night}/{code}.png）
+性质：非开源美术资源，版权归腾讯所有，无开放授权条款
+使用方式：不随本程序分发；仅当用户主动选择「腾讯天气」时，按原始天气码
+          从腾讯 CDN 按需联网加载，缓存于 ~/.local/state/lithescape/wx_icons/；
+          断网或加载失败自动回退内嵌「轻格白描」。
+说明：此处仅作来源与版权归属标注，不构成任何授权声明。
+
+附 2：「轻格白描」为本程序内置自绘图标，无第三方授权要求。

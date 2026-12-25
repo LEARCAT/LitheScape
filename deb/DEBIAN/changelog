@@ -5,6 +5,16 @@ lithescape (0.3.1) unstable; urgency=medium
     与大小卡渲染结果逐像素不变，并消除小卡跨天宽度检测的 2px 漂移。
   * 第三种卡片风格「醒目速览」更名「岁序迁流」，内部 key 由 glance 改为 almanac，
     旧配置及其独立设置快照在 Rust/Qt 两端自动迁移，已有用户设置不丢失。
+  * 三种卡片顶部天气图标统一跟随腾讯实况（observe），与腾讯天气网页实时状态一致。
+  * 新增「天气图标」设置项：默认内嵌「轻格白描」，可选「腾讯天气」在线昼夜彩色图标
+    （不内置，按原始天气码按需联网加载并缓存、加轻描边、失败自动回退白描）；
+    快照保留腾讯原始天气码供精确匹配，三卡与七日/时段图标同步切换。
+  * 「天气图标」新增 6 套内置开源图标包：Meteocons fill/flat/line/mono（MIT）、
+    和风天气·填充（CC BY 4.0）、Weather Icons（SIL OFL-1.1），按 7 类天气现象×昼夜
+    共 84 张 PNG 随包安装；设置页「关于」与 /usr/share/doc/lithescape/
+    weather-icon-credits.txt 提供完整署名与许可全文。
+  * 署名弹窗改为大窗口直接展开全文（等宽字体、无需点 Show Details），并在署名
+    文件中补注腾讯天气在线图标的来源与非开源版权归属；README 同步说明。
 
  -- 李军 <bodi@localhost>  Thu, 24 Dec 2026 22:20:00 +0800
 

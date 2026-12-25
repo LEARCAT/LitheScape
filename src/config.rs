@@ -211,6 +211,11 @@ pub struct WeatherConfig {
     pub show_alerts: bool,
     /// 当前卡片风格 key：classic / minimal / almanac
     pub style: String,
+    /// 天气图标来源（见 WEATHER_ICON_SOURCES）：builtin（轻格白描，默认）、
+    /// tencent（腾讯在线图标），以及 6 套内置开源图标包（Meteocons 四风格、
+    /// 和风天气·填充、Weather Icons）。全局字段，老配置缺此字段默认 builtin。
+    #[serde(default)]
+    pub icon_source: String,
     /// 每种卡片风格独立保存的 7 项配置（size/position/show_date/show_weather/
     /// time_font/scale/offset）。城市、定位、总开关全局共享，不放这里。
     #[serde(default)]
@@ -254,6 +259,21 @@ pub const WEATHER_STYLES: &[(&str, &str)] = &[
     ("classic", "浮光掠影"),
     ("minimal", "极致简约"),
     ("almanac", "岁序迁流"),
+];
+
+/// 天气图标来源及其显示名（Qt 下拉与 Rust 校验共用同一组 key）。
+/// builtin 为内嵌白色线描图标（默认），tencent 为腾讯天气在线彩色图标（不内置）；
+/// 其余 6 套为内置开源图标包（随 deb 安装到 /usr/share/lithescape/icons/weather/，
+/// 署名见 /usr/share/doc/lithescape/weather-icon-credits.txt）。
+pub const WEATHER_ICON_SOURCES: &[(&str, &str)] = &[
+    ("builtin", "轻格白描"),
+    ("tencent", "腾讯天气"),
+    ("meteocons_fill", "Meteocons fill"),
+    ("meteocons_flat", "Meteocons flat"),
+    ("meteocons_line", "Meteocons line"),
+    ("meteocons_mono", "Meteocons mono"),
+    ("qweather_fill", "和风天气 · 填充"),
+    ("weathericons", "Weather Icons"),
 ];
 
 impl WeatherConfig {
@@ -303,6 +323,7 @@ impl Default for WeatherConfig {
             show_weather: true,
             show_alerts: true,
             style: "classic".into(),
+            icon_source: "builtin".into(),
             styles: std::collections::HashMap::new(),
         }
     }
@@ -349,6 +370,11 @@ pub fn normalize_weather_style(c: &mut WeatherConfig) {
     }
     if !WEATHER_STYLES.iter().any(|(k, _)| *k == c.style) {
         c.style = "classic".into();
+    }
+    if c.icon_source.is_empty()
+        || !WEATHER_ICON_SOURCES.iter().any(|(k, _)| *k == c.icon_source)
+    {
+        c.icon_source = "builtin".into();
     }
 }
 

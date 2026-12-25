@@ -14,6 +14,8 @@ deb/usr/bin/
 deb/usr/share/fonts/
 # 打包暂存里的图标副本（源文件在 src/icons/，这里由 package.sh 复制）
 deb/usr/share/lithescape/icons/
+# 打包暂存里的署名文档副本（源文件在 src/icons/weather/CREDITS.txt）
+deb/usr/share/doc/
 __pycache__/
 *.pyc
 *.pyo

@@ -630,6 +630,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "show_weather": c.show_weather,
             "show_alerts": c.show_alerts,
             "style": c.style,
+            "icon_source": c.icon_source,
             "styles": c.styles,
         }));
     } else if path == "/weathercfg/set" {
@@ -643,6 +644,12 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                 c.styles.insert(old, c.snapshot_style());
                 c.apply_style(&v);
                 c.style = v;
+            }
+        }
+        // 天气图标来源：只接受 WEATHER_ICON_SOURCES 登记的 key，非法值忽略。
+        if let Some(v) = query_param(&query, "icon_source") {
+            if crate::config::WEATHER_ICON_SOURCES.iter().any(|(k, _)| *k == v) {
+                c.icon_source = v;
             }
         }
         if let Some(v) = query_param(&query, "enabled") {
@@ -757,6 +764,7 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "show_weather": c.show_weather,
             "show_alerts": c.show_alerts,
             "style": c.style,
+            "icon_source": c.icon_source,
             "styles": c.styles,
         }));
     } else if path == "/smartpause" {
@@ -2039,8 +2047,8 @@ mod tests {
         assert!(qt.contains("def wx_row_font_px(small=False):") &&
                 qt.contains("WeatherOverlay._white(w, font_px)"),
                 "七日行各列必须共用 wx_row_font_px 统一字号");
-        assert!(qt.contains("WeatherHourCell(h[0], h[1], h[2], small=small)"),
-                "时段格须按大/小卡缩放字号，不再写死 11px");
+        assert!(qt.contains("WeatherHourCell(h[0], h[1], h[2], small=small,\n                                       raw_code=h[3] if len(h) > 3 else \"\",\n                                       desc=h[4] if len(h) > 4 else \"\",\n                                       period=h[5] if len(h) > 5 else None)"),
+                "时段格须按大/小卡缩放字号，并透传腾讯原始天气码、天气描述与昼夜");
         // 0 分裁切：时间占位按当前文本 + 安全余量定宽。
         assert!(qt.contains("fm_tw.width(self.lbl_time.text()) + 4") &&
                 qt.contains("fm_t.width(self.m3_time.text()) + 6"),
@@ -2835,14 +2843,16 @@ mod tests {
         assert!(qt.contains("def _white(w, size, weight=400, pad_top=0, pad_bottom=0, pad_right=0):") &&
                 qt.contains("w.setContentsMargins(0, 0, pad_right, 0)") &&
                 !qt.contains("padding-right:%dpx;") &&
-                qt.contains("pad = px(6)") &&
+                qt.contains("pad = max(px(6), 14)") &&
+                qt.contains("m = (px(11), px(10), px(13), px(10))") &&
+                qt.contains("x = scr.right() - w - m_right") &&
                 qt.contains("self._almanac_right_pad = pad") &&
                 qt.contains("f_time = self._almanac_time_font(self.g_time, base_time_px, scale, pad_right=pad)") &&
                 qt.contains("self._white(self.g_date, date_px, pad_right=pad)") &&
                 qt.contains("self._white(self.g_wx, wx_px, 500, pad_right=pad)") &&
                 qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(\n            self.g_date.font(), _ALMANAC_DATE_W_TPL) + pad)") &&
                 qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)") &&
-                qt.contains("fm_t.width(self.g_time.text()) + px(6))))) + pad") &&
+                qt.contains("fm_t.width(self.g_time.text()) + pad)))) + pad") &&
                 qt.contains("right = cw - getattr(self, \"_almanac_right_pad\", 0)"),
                 "岁序迁流右对齐三行须用 setContentsMargins 预留描边余量防末位数字被裁、且不得用 QSS padding-right 裁字，可见右缘与预警左缘同步补偿");
         // 预警 + 七日天气：预警胶囊/详情/七日天气左缘对齐上方天气行可见左缘
@@ -2884,5 +2894,131 @@ mod tests {
                 qt.contains("styles.setdefault(\"almanac\", snap)") &&
                 qt.contains("if key == \"glance\":\n            key = \"almanac\""),
                 "旧 glance key 与独立配置快照须在 Rust/Qt 两端自动迁移到 almanac");
+        // 三种卡片顶部天气图标统一跟随实时实况（observe 的 code/desc），
+        // 与腾讯天气网页实时状态一致；不再取 days[0] 日报码，避免实况与白天
+        // 预报不同（实时下雨/白天多云）时卡片与网页不符。三处共用 live_kind。
+        assert!(qt.contains("live_desc = self.snap.get(\"desc\", \"\")") &&
+                qt.contains("live_kind = self._wx_kind(code, live_desc)") &&
+                qt.contains("live_raw = self.snap.get(\"raw_code\", \"\")") &&
+                qt.contains("self.wx_icon.set_kind(live_kind, live_raw, live_desc)") &&
+                qt.contains("self.m3_icon.set_kind(live_kind, live_raw, live_desc)") &&
+                qt.contains("self.g_icon.set_kind(live_kind, live_raw, live_desc)") &&
+                !qt.contains("top_code = days[0].get(\"code\", code)"),
+                "三种卡片顶部图标须共用实时实况口径 live_kind 与腾讯原始码 live_raw，不得退回今日日报码");
+    }
+
+    #[test]
+    fn weather_icon_source_wired_end_to_end() {
+        let cfg = include_str!("config.rs");
+        let wx = include_str!("weather.rs");
+        let gal = include_str!("gallery.rs");
+        let qt = include_str!("gallery_qt.py");
+        // Rust：默认 builtin（轻格白描），两端共用同一组 key；GET/SET 均打通。
+        assert!(cfg.contains("(\"builtin\", \"轻格白描\")") &&
+                cfg.contains("(\"tencent\", \"腾讯天气\")") &&
+                cfg.contains("(\"meteocons_fill\", \"Meteocons fill\")") &&
+                cfg.contains("(\"meteocons_flat\", \"Meteocons flat\")") &&
+                cfg.contains("(\"meteocons_line\", \"Meteocons line\")") &&
+                cfg.contains("(\"meteocons_mono\", \"Meteocons mono\")") &&
+                cfg.contains("(\"qweather_fill\", \"和风天气 · 填充\")") &&
+                cfg.contains("(\"weathericons\", \"Weather Icons\")") &&
+                cfg.contains("icon_source: \"builtin\".into()"),
+                "天气图标来源默认内嵌「轻格白描」，另提供腾讯天气与 6 套内置开源包");
+        assert!(gal.contains("\"icon_source\": c.icon_source") &&
+                gal.contains("query_param(&query, \"icon_source\")") &&
+                gal.contains("WEATHER_ICON_SOURCES.iter().any(|(k, _)| *k == v)"),
+                "/weathercfg 须读写并校验 icon_source");
+        // 腾讯原始天气码贯通实况/七日/逐小时，供在线图标精确匹配编号。
+        assert!(wx.contains("raw_code: obs.weather_code.clone()") &&
+                wx.contains("raw_code: d.day_weather_code.clone()") &&
+                wx.contains("raw_code: h.weather_code.clone()"),
+                "快照须保留腾讯原始天气码，供在线图标按编号取图");
+        // Qt：设置行在「时钟天气」下、默认白描、可选腾讯天气、即时切换。
+        assert!(qt.contains("\"天气图标\", \"白描 / 开源图标 / 腾讯天气\"") &&
+                qt.contains("icon_opts = _WX_ICON_OPTS") &&
+                qt.contains("text_w = max([fm.width(self._popup.inner.item(i).text())") &&
+                qt.contains("int(math.ceil(text_w)) + 44") &&
+                qt.contains("self.set_icon_source.changed.connect(self._on_icon_source_change)") &&
+                qt.contains("http_json(\"/weathercfg/set?icon_source=\" + val)") &&
+                qt.contains("set_wx_icon_source(val)"),
+                "设置页须提供「天气图标」按文字宽度自适应的下拉并即时切换图标来源");
+        // 腾讯图标不内置：按需从腾讯 CDN 加载，轻描边折中，失败回退内嵌白描。
+        assert!(qt.contains("https://mat1.gtimg.com/pingjs/ext2020/weather/pc/icon/currentweather") &&
+                qt.contains("WxIconLoadTask") &&
+                qt.contains("WxIconSignals") &&
+                qt.contains("_WX_ONLINE_DIR") &&
+                qt.contains("110 if soft else 200") &&
+                qt.contains("2 if soft else 4") &&
+                qt.contains("else:\n            _weather_icon_painter"),
+                "腾讯图标须在线按需加载 + 轻描边 + 失败回退内嵌白描");
+        // 三卡 + 七日行 + 时段格都透传 raw_code/desc/period，避免只有顶部换图标。
+        assert!(qt.contains("set_wx_icon_source(cfg.get(\"icon_source\", \"builtin\"))") &&
+                qt.contains("raw_code=d.get(\"raw_code\", \"\")") &&
+                qt.contains("desc=d.get(\"desc\", \"\"), period=\"day\"") &&
+                qt.contains("slots.append((name, kind, temp, raw_code, desc, per))"),
+                "reload_cfg 须同步图标来源，且七日行/时段格须透传天气描述与昼夜");
+    }
+
+    #[test]
+    fn builtin_open_source_weather_icons_and_credits() {
+        let cfg = include_str!("config.rs");
+        let qt = include_str!("gallery_qt.py");
+        let pkg = include_str!("../package.sh");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/icons/weather");
+        // Rust 与 Qt 两端图标来源清单严格同序同名，避免下拉与校验漂移。
+        let keys = ["builtin", "tencent", "meteocons_fill", "meteocons_flat",
+                    "meteocons_line", "meteocons_mono", "qweather_fill",
+                    "weathericons"];
+        let labels = ["轻格白描", "腾讯天气", "Meteocons fill", "Meteocons flat",
+                      "Meteocons line", "Meteocons mono", "和风天气 · 填充",
+                      "Weather Icons"];
+        for (k, l) in keys.iter().zip(labels.iter()) {
+            assert!(cfg.contains(&format!("(\"{}\", \"{}\")", k, l)) &&
+                    qt.contains(&format!("(\"{}\", \"{}\")", k, l)),
+                    "图标来源 {} / {} 须在 Rust 与 Qt 两端一致", k, l);
+        }
+        // 6 套内置开源包 × 昼夜 × 7 类现象 = 84 张 PNG 全部随源码入库。
+        let sources = ["meteocons_fill", "meteocons_flat", "meteocons_line",
+                       "meteocons_mono", "qweather_fill", "weathericons"];
+        let phenoms = ["clear", "partly-cloudy", "cloudy", "rain", "thunder",
+                       "snow", "fog"];
+        for src in sources.iter() {
+            for period in ["day", "night"].iter() {
+                for p in phenoms.iter() {
+                    let f = root.join(src).join(format!("{}_{}.png", period, p));
+                    assert!(f.is_file(), "缺少内置开源天气图标: {}", f.display());
+                }
+            }
+        }
+        // 署名与许可全文须随包分发，且设置页「关于」提供查看入口。
+        for f in ["CREDITS.txt", "LICENSES/Meteocons-MIT.txt",
+                  "LICENSES/QWeather-MIT.txt", "LICENSES/CC-BY-4.0.txt",
+                  "LICENSES/WeatherIcons-OFL-1.1.txt"].iter() {
+            assert!(root.join(f).is_file(), "缺少署名/许可文件: {}", f);
+        }
+        let credits = std::fs::read_to_string(root.join("CREDITS.txt")).unwrap_or_default();
+        for who in ["Bas Milius", "QWeather", "Lukas Bischoff", "Erik Flowers",
+                    "MIT", "CC BY 4.0", "OFL-1.1",
+                    "腾讯天气", "mat1.gtimg.com", "版权归腾讯所有"].iter() {
+            assert!(credits.contains(who), "署名文件缺少 {} 的版权/许可声明", who);
+        }
+        // 署名弹窗直接展开全文且窗口足够大，不依赖 QMessageBox 的 Show Details 折叠。
+        assert!(qt.contains("credits://weather-icons") &&
+                qt.contains("weather-icon-credits.txt") &&
+                qt.contains("QDialog") &&
+                qt.contains("setPlainText(text)") &&
+                !qt.contains("setDetailedText"),
+                "设置页「关于」须提供直接展开全文的图标署名查看入口");
+        assert!(pkg.contains("src/icons/weather") &&
+                pkg.contains("weather-icon-credits.txt"),
+                "package.sh 须把内置开源图标包与署名安装进 deb");
+        // 所有其它来源（内置白描 + 6 套开源包）须逐张按自身内容包围盒等比缩放居中，
+        // 对齐腾讯天气图标「内容铺满 ~94%、中心 (0.5,0.5)」的口径，大小与位置一致。
+        assert!(qt.contains("_WX_ICON_FILL = 0.94") &&
+                qt.contains("def _wx_fit_content(") &&
+                qt.contains("pm = _wx_fit_content(pm.toImage(), pm.width())") &&
+                qt.contains("pm = _wx_fit_content(img, max(img.width(), img.height()))"),
+                "内置白描与开源天气图标须逐张对齐腾讯图标大小与中心位置");
     }
 }
