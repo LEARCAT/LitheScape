@@ -6,15 +6,14 @@
 //!   3. 安装成功后清理安装包，并拉起新版 exe（--launch）。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 /// 等待指定 pid 退出（最多 60 秒），父进程已不存在时立即返回。
 fn wait_pid(pid: u32) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
-        // tasklist 查询指定 pid 是否仍存活
-        let out = Command::new("tasklist")
+        // tasklist 查询指定 pid 是否仍存活（silent_command 杜绝控制台黑窗）
+        let out = crate::platform::win::silent_command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output();
         match out {
@@ -36,10 +35,16 @@ fn find_value(args: &[String], flag: &str) -> Option<String> {
         .map(|w| w[1].trim_matches('"').to_string())
 }
 
-/// 标准安装位置（与 installer/LitheScape.iss 的 DefaultDirName 一致）。
+/// 当前安装目录的 exe 路径（优先当前进程，其次安装目录资源）。
+/// 默认 D:\LitheSoft\LitheScape，自定义安装与便携运行同样适用。
 pub fn installed_exe() -> PathBuf {
-    crate::platform::local_appdata_path()
-        .join("Programs/LitheScape/LitheScape.exe")
+    crate::platform::current_exe()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("LitheScape.exe"))
+        .or_else(|| crate::platform::app_dir().map(|d| d.join("LitheScape.exe")))
+        .unwrap_or_else(|| {
+            crate::platform::local_appdata_path()
+                .join("Programs/LitheScape/LitheScape.exe")
+        })
 }
 
 /// 运行 --apply-update 助手流程。返回是否安装成功。
@@ -58,20 +63,36 @@ pub fn apply_update(args: &[String]) -> bool {
         }
     }
 
-    let status = Command::new(&installer)
-        .args(["/VERYSILENT", "/NORESTART", "/SP-", "/SUPPRESSMSGBOXES"])
-        .status();
+    // --launch 由主程序按 current_exe() 传入，代表用户实际安装目录的 exe。
+    // 安装包设了 UsePreviousAppDir=no，必须显式传 /DIR 覆盖同一目录，
+    // 否则自定义安装的用户更新后会被装回默认路径，导致启动的还是旧版本。
+    let launch = find_value(args, "--launch").map(PathBuf::from);
+    let mut run = crate::platform::win::silent_command(&installer);
+    run.args(["/VERYSILENT", "/NORESTART", "/SP-", "/SUPPRESSMSGBOXES"]);
+    if let Some(dir) = launch.as_ref().and_then(|p| p.parent()) {
+        if !dir.as_os_str().is_empty() {
+            // 不要手工加引号：Rust Command 在 Windows 上会自动为含空格的参数
+            // 加引号，手工引号会被二次转义，导致 Inno Setup 收到带引号的非法路径。
+            run.arg(format!("/DIR={}", dir.display()));
+        }
+    }
+    let status = run.status();
     let ok = matches!(status, Ok(s) if s.success());
     if !ok {
         eprintln!("[warn] 更新助手：静默安装失败，保留安装包 {:?}", status);
         return false;
     }
+    eprintln!("[info] 更新助手：安装完成，目标目录 {:?}", launch.as_ref().and_then(|p| p.parent()));
     let _ = std::fs::remove_file(&installer);
-    eprintln!("[info] 更新助手：安装完成，已清理安装包");
 
-    if let Some(launch) = find_value(args, "--launch").map(PathBuf::from) {
+    if let Some(launch) = launch {
         if launch.is_file() {
-            let _ = Command::new(&launch).spawn();
+            use std::process::Stdio;
+            let _ = crate::platform::win::silent_command(&launch)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
         }
     }
     true

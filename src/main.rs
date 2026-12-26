@@ -1,5 +1,9 @@
 //! LitheScape 轻格壁纸 —— deepin V25 桌面壁纸与天气应用（Rust / zbus SNI）
 
+// Windows 正式版使用 GUI 子系统：双击运行不再弹出黑色控制台窗口；
+// debug 构建保留控制台，方便 cargo run 查看 [info] 日志。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod bing;
 mod config;
 mod gallery;
@@ -10,21 +14,17 @@ mod updater;
 mod weather;
 
 #[cfg(not(windows))]
-use tray::{dispatch_click, BusyState, DbMenu, Shared, SniItem};
+use tray::{dispatch_click, BusyState, ClickSender, DbMenu, Shared, SniItem};
 #[cfg(windows)]
 mod tray_win;
 #[cfg(windows)]
 mod updater_win;
 #[cfg(windows)]
-use tray::{BusyState, Shared};
+use tray::{BusyState, ClickSender, Shared};
 #[cfg(not(windows))]
 use zbus::zvariant::ObjectPath;
 #[cfg(not(windows))]
 use zbus::Connection;
-
-/// 菜单点击 channel：DBus 回调只投递 id，主循环取出来异步处理，
-/// 避免耗时操作阻塞 SNI 连接而拖累整个托盘。
-type ClickSender = std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>>;
 
 /// 版本号单一来源：直接取 Cargo.toml 的 version，避免多处硬编码不同步
 /// （参考 LitheZones 的做法）
@@ -43,7 +43,8 @@ trait StatusNotifierWatcher {
     fn register_status_notifier_item(&self, service: &str) -> zbus::Result<()>;
 }
 
-/// 拉起当前可执行文件的新实例（setsid 脱离会话，父进程退出后仍存活）。
+/// 拉起当前可执行文件的新实例（setsid 脱离会话，父进程退出后仍存活；Linux 专用）。
+#[cfg(not(windows))]
 fn spawn_current_binary() {
     let exe = match platform::current_exe() {
         Some(p) => p,
@@ -57,16 +58,14 @@ fn spawn_current_binary() {
     }
 }
 
-/// 从 deb 文件名解析版本号：lithescape_0.2.1_amd64.deb -> 0.2.1
+/// 从 deb 文件名解析版本号：lithescape_0.2.1_amd64.deb -> 0.2.1（Linux 专用）
+/// 提取版本段后复用 updater::parse_version 做三段数字校验，避免非法文件名混入。
+#[cfg(not(windows))]
 fn version_from_deb(path: &std::path::Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let rest = name.strip_prefix("lithescape_")?;
-    let ver = rest.split('_').next()?.to_string();
-    if ver.is_empty() {
-        None
-    } else {
-        Some(ver)
-    }
+    let ver = rest.split('_').next()?;
+    updater::parse_version(ver).map(|_| ver.to_string())
 }
 
 /// 拉起一个脱离会话的等待助手：系统安装器装完新版后由它自动启动程序并清理缓存 deb。
@@ -81,7 +80,8 @@ fn spawn_waiter(deb: &std::path::Path) {
 }
 
 /// 最多等 15 分钟，每 2 秒查一次 dpkg 版本；新版本落地后清理缓存 deb 并自动拉起程序。
-/// 用户取消安装则超时静默退出，不会留下常驻进程。
+/// 用户取消安装则超时静默退出，不会留下常驻进程（Linux 专用）。
+#[cfg(not(windows))]
 fn wait_for_install_then_start(deb: &std::path::PathBuf) {
     let version = version_from_deb(deb);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
@@ -113,6 +113,10 @@ async fn main() {
     // 诊断/更新助手等子命令不需要写配置，跳过。
     if !args.iter().any(|a| a.starts_with("--")) {
         config::init_defaults_once();
+        // Windows 开机启动：默认开启，按持久化开关同步 HKCU\...\Run 项
+        // （路径失效或升级后自动纠正；用户手动关闭后尊重其选择）。
+        #[cfg(windows)]
+        platform::sync_auto_start();
     }
 
     // 命令行参数：--restore-slideshow 恢复系统壁纸轮播后退出
@@ -140,6 +144,7 @@ async fn main() {
             busy: BusyState::default(),
             previews: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             gallery_port: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            #[cfg(not(windows))]
             update_tx: None,
         };
         if let Ok(port) = gallery::start(shared.clone()) {
@@ -151,7 +156,8 @@ async fn main() {
         return;
     }
 
-    // 安装等待助手：系统安装器完成安装后清理缓存 deb 并自动拉起新版（见 spawn_waiter）。
+    // 安装等待助手：系统安装器完成安装后清理缓存 deb 并自动拉起新版（Linux 专用）。
+    #[cfg(not(windows))]
     if let Some(pos) = args.iter().position(|a| a == "--wait-and-start") {
         if let Some(deb) = args.get(pos + 1) {
             wait_for_install_then_start(&std::path::PathBuf::from(deb));
@@ -160,8 +166,7 @@ async fn main() {
     }
 
     // 更新助手模式：旧进程已退出并释放单实例锁，这里只负责安装 + 启动新版。
-    #[allow(unused_variables)]
-    if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+    if args.iter().any(|a| a == "--apply-update") {
         #[cfg(windows)]
         {
             // Inno Setup 静默安装助手（对应 LitheTouch UpdateHelper）：
@@ -169,21 +174,23 @@ async fn main() {
             updater_win::apply_update(&args);
         }
         #[cfg(not(windows))]
-        if let Some(deb) = args.get(pos + 1) {
-            let path = std::path::PathBuf::from(deb);
-            let (msg, outcome) = updater::apply_downloaded(&path);
-            platform::notify("软件更新", &msg);
-            match outcome {
-                updater::InstallOutcome::Installed => {
-                    // dpkg 已真正装好：稍等收尾后立即启动新版
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    spawn_current_binary();
+        if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+            if let Some(deb) = args.get(pos + 1) {
+                let path = std::path::PathBuf::from(deb);
+                let (msg, outcome) = updater::apply_downloaded(&path);
+                platform::notify("软件更新", &msg);
+                match outcome {
+                    updater::InstallOutcome::Installed => {
+                        // dpkg 已真正装好：稍等收尾后立即启动新版
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        spawn_current_binary();
+                    }
+                    updater::InstallOutcome::OpenedInstaller => {
+                        // 安装器还要用户点几步，交给等待助手：装完清理缓存 deb 并自动启动
+                        spawn_waiter(&path);
+                    }
+                    updater::InstallOutcome::Failed => {}
                 }
-                updater::InstallOutcome::OpenedInstaller => {
-                    // 安装器还要用户点几步，交给等待助手：装完清理缓存 deb 并自动启动
-                    spawn_waiter(&path);
-                }
-                updater::InstallOutcome::Failed => {}
             }
         }
         return;
@@ -198,10 +205,13 @@ async fn main() {
         return;
     }
 
-    #[allow(unused_mut)]
+    // Linux DBus 菜单点击与更新包回传 channel；Windows 走 Win32 托盘消息循环，
+    // 更新由独立助手处理，无需这三条 channel（避免创建后直接丢弃的死代码）。
+    #[cfg(not(windows))]
     let (click_tx, mut click_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
-    #[allow(unused_mut)]
+    #[cfg(not(windows))]
     let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<std::path::PathBuf>();
+    #[cfg(not(windows))]
     let click_tx: ClickSender = std::sync::Arc::new(std::sync::Mutex::new(Some(click_tx)));
 
     let cfg = config::load_config();
@@ -210,6 +220,7 @@ async fn main() {
         busy: BusyState::default(),
         previews: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         gallery_port: std::sync::Arc::new(std::sync::Mutex::new(0)),
+        #[cfg(not(windows))]
         update_tx: Some(update_tx),
     };
 
@@ -359,6 +370,7 @@ async fn main() {
 
     // 启动时静默检查一次更新：只有发现新版本才弹系统通知，
     // 已是最新或网络不可达都不提示。放在独立线程，不阻塞托盘启动。
+    // Windows 与 Linux 行为一致（子进程静默启动，不会弹控制台黑窗）。
     tokio::task::spawn_blocking(|| {
         if let Some(hint) = updater::startup_hint(VERSION) {
             platform::notify("软件更新", &hint);
@@ -394,7 +406,6 @@ async fn main() {
     {
         // Windows 用 Win32 托盘消息循环；菜单点击直接派发到同一个 dispatch_click。
         // 更新包下载完成后由 updater 的后台线程启动独立助手，不再走主循环 pending_update。
-        let _ = (click_tx, click_rx, update_rx);
         tray_win::run_tray(shared.clone());
     }
 
@@ -415,7 +426,7 @@ async fn main() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

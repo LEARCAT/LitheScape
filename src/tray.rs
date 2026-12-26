@@ -11,6 +11,7 @@ use crate::config::{
 use crate::{bing, VERSION};
 #[cfg(not(windows))]
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 #[cfg(not(windows))]
@@ -18,17 +19,18 @@ use zbus::interface;
 #[cfg(not(windows))]
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use std::time::{Duration, Instant};
+#[cfg(not(windows))]
 use tokio::sync::mpsc::UnboundedSender;
 
-// 菜单项 ID
-const ID_NOW: i32 = 1;
-const ID_UPDATE: i32 = 8;
-const ID_QUIT: i32 = 9;
-const ID_PREVIEW: i32 = 10; // 壁纸画廊
-const ID_FAVORITES: i32 = 11; // 壁纸收藏
-const ID_SETTINGS: i32 = 12;  // 功能设置
+// 菜单项 ID：Linux DBusMenu 与 Windows 右键菜单共用同一份定义，防止两端漂移。
+pub(crate) const ID_NOW: i32 = 1;
+pub(crate) const ID_UPDATE: i32 = 8;
+pub(crate) const ID_QUIT: i32 = 9;
+pub(crate) const ID_PREVIEW: i32 = 10; // 壁纸画廊
+pub(crate) const ID_FAVORITES: i32 = 11; // 壁纸收藏
+pub(crate) const ID_SETTINGS: i32 = 12;  // 功能设置
 // 0.2.87：左键点托盘图标走 toggle（开则关、关则开），与菜单「壁纸画廊」区分。
-const ID_TOGGLE: i32 = 13;
+pub(crate) const ID_TOGGLE: i32 = 13;
 
 /// 一条预览记录
 #[derive(Clone)]
@@ -89,7 +91,9 @@ pub struct Shared {
     pub busy: BusyState,
     pub previews: Arc<Mutex<Vec<PreviewItem>>>,
     pub gallery_port: Arc<Mutex<u16>>,
-    /// 更新包下载完成后回传给主循环，主循环退出后再交给助手安装。
+    /// 更新包下载完成后回传给主循环，主循环退出后再交给助手安装（Linux 专用；
+    /// Windows 由 updater_win::launch_apply_helper 直接拉起独立助手）。
+    #[cfg(not(windows))]
     pub update_tx: Option<UnboundedSender<PathBuf>>,
 }
 
@@ -167,7 +171,6 @@ impl SniItem {
 
 #[cfg(not(windows))]
 #[interface(name = "org.kde.StatusNotifierItem")]
-#[cfg(not(windows))]
 impl SniItem {
     #[zbus(property, name = "Category")]
     fn category(&self) -> String {
@@ -261,8 +264,8 @@ impl SniItem {
 }
 
 /// 菜单点击发送端：由 event() 持有，只负责投递 id，绝不在 DBus 回调里执行业务逻辑。
-#[cfg(not(windows))]
-type ClickSender = Arc<Mutex<Option<UnboundedSender<i32>>>>;
+/// 双端共享同一类型别名，避免 main.rs 与 tray.rs 各自定义漂移。
+pub(crate) type ClickSender = Arc<Mutex<Option<UnboundedSender<i32>>>>;
 
 #[cfg(not(windows))]
 pub struct DbMenu {
@@ -341,14 +344,29 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
             }
         }
         ID_UPDATE => {
-            let tx = shared.update_tx.clone();
-            std::thread::spawn(move || check_update(tx));
+            #[cfg(windows)]
+            std::thread::spawn(check_update);
+            #[cfg(not(windows))]
+            {
+                if let Some(tx) = shared.update_tx.clone() {
+                    std::thread::spawn(move || check_update(tx));
+                }
+            }
         }
         ID_QUIT => {
             // 桌面天气卡片与画廊同属 Qt 常驻子进程，主程序 exit 不会带走它；
             // 先通知它一起退出，否则用户看到「软件退了、卡片还在」。
-            crate::gallery::quit_qt_gallery();
-            std::process::exit(0);
+            #[cfg(windows)]
+            {
+                // 让 Win32 托盘消息循环正常结束，以便 WM_DESTROY 删除托盘图标、
+                // 再由 main 收尾退出 Qt 子进程（直接 process::exit 会留幽灵图标）。
+                crate::tray_win::request_quit();
+            }
+            #[cfg(not(windows))]
+            {
+                crate::gallery::quit_qt_gallery();
+                std::process::exit(0);
+            }
         }
         _ => {}
     }
@@ -356,7 +374,6 @@ pub fn dispatch_click(shared: &Shared, id: i32) {
 
 #[cfg(not(windows))]
 #[interface(name = "com.canonical.dbusmenu")]
-#[cfg(not(windows))]
 impl DbMenu {
     #[zbus(property, name = "Version")]
     fn version(&self) -> u32 {
@@ -420,7 +437,7 @@ impl DbMenu {
 ///   头：「正在检查更新…」点击立即反馈
 ///   尾：下载完成 / 已是最新 / 失败，一条结果
 /// 下载过程静默，不弹通知。
-fn check_update(update_tx: Option<UnboundedSender<PathBuf>>) {
+fn check_update(#[cfg(not(windows))] update_tx: UnboundedSender<PathBuf>) {
     // 1) 点击即反馈：立刻弹「正在检查更新」，避免用户以为没反应
     let id = crate::platform::notify_progress("软件更新", "正在检查更新…", 0, 0).unwrap_or(0);
 
@@ -440,15 +457,14 @@ fn check_update(update_tx: Option<UnboundedSender<PathBuf>>) {
         {
             // Windows：下载完成后拉起独立助手并主动退出，助手等待本进程
             // 退出后静默安装新版并拉起，避免 exe 被占用导致覆盖失败。
-            let _ = update_tx;
             if crate::updater_win::launch_apply_helper(&path) {
                 crate::gallery::quit_qt_gallery();
                 std::process::exit(0);
             }
         }
         #[cfg(not(windows))]
-        if let Some(tx) = update_tx {
-            let _ = tx.send(path);
+        {
+            let _ = update_tx.send(path);
         }
     }
 }
@@ -540,6 +556,18 @@ pub fn spawn_login_favorite_apply() {
     });
 }
 
+/// 顺序轮播时按 last_enddate 找下一张收藏的索引；last_enddate 为空或已不在收藏中则从 0 开始。
+fn next_favorite_index(favorites: &[HistoryItem], last_enddate: &str) -> usize {
+    if last_enddate.is_empty() {
+        return 0;
+    }
+    favorites
+        .iter()
+        .position(|h| h.meta.enddate == last_enddate)
+        .map(|p| (p + 1) % favorites.len())
+        .unwrap_or(0)
+}
+
 /// 开启收藏自动更换时立即切到一张收藏壁纸。
 /// 必须先进入「收藏壁纸」状态，轮播线程才会接管；否则用户当前还是每日壁纸，
 /// 轮播线程按设计不动作，开启后要等到用户手动收藏一张才生效。
@@ -549,11 +577,7 @@ pub fn start_favorite_rotation() {
         return;
     }
     let mut fav_cfg = load_fav_slideshow();
-    let pos = favorites
-        .iter()
-        .position(|h| h.meta.enddate == fav_cfg.last_enddate)
-        .map(|p| (p + 1) % favorites.len())
-        .unwrap_or(0);
+    let pos = next_favorite_index(&favorites, &fav_cfg.last_enddate);
     let target = favorites[pos].clone();
     match bing::apply_favorite(&target) {
         Ok(_) => {
@@ -656,14 +680,8 @@ pub fn spawn_favorite_rotation(shared: Shared) {
                 }
                 p
             }
-        } else if fav_cfg.last_enddate.is_empty() {
-            0
         } else {
-            favorites
-                .iter()
-                .position(|h| h.meta.enddate == fav_cfg.last_enddate)
-                .map(|p| (p + 1) % favorites.len())
-                .unwrap_or(0)
+            next_favorite_index(&favorites, &fav_cfg.last_enddate)
         };
         let target = favorites[pos].clone();
         // 无论成功失败都记录本次尝试，避免失败时每 5 秒反复重试、刷屏通知

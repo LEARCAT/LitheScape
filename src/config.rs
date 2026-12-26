@@ -84,10 +84,6 @@ pub struct HistoryItem {
 /// 归档最多保留天数，防止无限增长（一年足够）
 const HISTORY_MAX: usize = 365;
 
-pub fn home_dir() -> PathBuf {
-    crate::platform::home_dir()
-}
-
 pub fn config_path() -> PathBuf {
     crate::platform::config_dir().join("config.json")
 }
@@ -514,6 +510,37 @@ pub fn save_smart_pause(cfg: &SmartPause) {
     save_json(&smart_pause_path(), cfg);
 }
 
+/// Windows 开机启动开关（对齐轻格手写 AppSettings.AutoStart，默认开启）。
+/// 独立于其它配置，用户可在功能设置里随时关闭；关闭后重启不会自动再打开。
+#[cfg(windows)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoStartCfg {
+    pub enabled: bool,
+}
+
+#[cfg(windows)]
+impl Default for AutoStartCfg {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[cfg(windows)]
+pub fn auto_start_path() -> PathBuf {
+    crate::platform::state_dir().join("auto-start.json")
+}
+
+#[cfg(windows)]
+pub fn load_auto_start() -> AutoStartCfg {
+    load_json(&auto_start_path())
+}
+
+#[cfg(windows)]
+pub fn save_auto_start(cfg: &AutoStartCfg) {
+    save_json(&auto_start_path(), cfg);
+}
+
 /// 界面偏好（0.2.81 设计稿新增项）：与业务配置分开存放，避免改动旧结构引发回归。
 /// 全部字段带默认值，老用户升级后首次读取即为"跟随系统 / 全部开启"的稳妥状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -650,10 +677,18 @@ mod tests {
 
     #[test]
     fn favorites_toggle_and_persist() {
-        // 用临时 HOME 隔离，避免污染用户真实收藏
+        // 用临时 HOME / LOCALAPPDATA / APPDATA 隔离，避免污染用户真实收藏
+        // （Windows 下 platform::state_dir 读 LOCALAPPDATA，只设 HOME 无效）。
         let tmp = std::env::temp_dir().join(format!("lithescape-fav-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
         let _ = fs::create_dir_all(&tmp);
+        let orig: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "LOCALAPPDATA", "APPDATA"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
         std::env::set_var("HOME", &tmp);
+        std::env::set_var("LOCALAPPDATA", &tmp);
+        std::env::set_var("APPDATA", &tmp);
 
         assert!(load_favorites().is_empty());
         assert!(!is_favorite("20261127"));
@@ -675,6 +710,12 @@ mod tests {
         assert_eq!(all[0].meta.enddate, "20261127");
 
         let _ = fs::remove_dir_all(&tmp);
+        for (k, v) in orig {
+            match v {
+                Some(x) => std::env::set_var(k, x),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 
     #[test]

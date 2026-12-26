@@ -1,13 +1,15 @@
 //! LitheScape 轻格壁纸：API、下载、壁纸设置
 
 use crate::config::{
-    home_dir, load_fav_slideshow, load_history, load_state, save_dir, save_fav_slideshow,
-    save_state, Config, HistoryItem, MetaInfo, State,
+    load_fav_slideshow, load_history, load_state, save_dir, save_fav_slideshow, save_state, Config,
+    HistoryItem, MetaInfo, State,
 };
+use crate::platform::home_dir;
 use reqwest::blocking::Client;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -15,6 +17,7 @@ use std::time::Duration;
 /// 单个外部命令的最长等待时间。DDE 的 DBus 服务在异常时可能永不回复，
 /// 若用 Command::output() 无限等待，后台线程会永久卡住并让 busy 无法复位，
 /// 表现为「托盘点击没反应」。所有外部命令都必须经此封装。
+#[cfg(not(windows))]
 const CMD_TIMEOUT: Duration = Duration::from_secs(8);
 
 const API_URL: &str = "https://www.bing.com/HPImageArchive.aspx";
@@ -222,17 +225,15 @@ pub fn download_image_min(url: &str, dest: &Path, min_bytes: usize) -> Result<()
 /// 带超时地执行外部命令并捕获输出。
 /// 关键点：把子进程放进独立进程组，超时后整组杀掉，避免 dbus-send/gsettings
 /// 挂在 DDE 无响应的 DBus 调用上时留下僵尸进程或继续占用资源。
+#[cfg(not(windows))]
 fn cmd_output(argv: &[&str]) -> Option<std::process::Output> {
     use std::sync::mpsc;
 
     let mut command = Command::new(argv[0]);
     command.args(&argv[1..]);
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::process::CommandExt;
-        // 独立进程组，便于超时后连带子进程一起清理
-        command.process_group(0);
-    }
+    use std::os::unix::process::CommandExt;
+    // 独立进程组，便于超时后连带子进程一起清理
+    command.process_group(0);
     let child = match command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -249,31 +250,24 @@ fn cmd_output(argv: &[&str]) -> Option<std::process::Output> {
     match rx.recv_timeout(CMD_TIMEOUT) {
         Ok(Ok(out)) => Some(out),
         _ => {
-            #[cfg(not(windows))]
-            {
-                // 杀掉整个进程组（负 pid 已包含子进程本身，无需再单独杀一次）
-                let _ = Command::new("kill")
-                    .args(["-9", &format!("-{pid}")])
-                    .output();
-            }
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .output();
-            }
+            // 杀掉整个进程组（负 pid 已包含子进程本身，无需再单独杀一次）
+            let _ = Command::new("kill")
+                .args(["-9", &format!("-{pid}")])
+                .output();
             eprintln!("[warn] 命令超时已终止: {} (pid {pid})", argv[0]);
             None
         }
     }
 }
 
+#[cfg(not(windows))]
 fn cmd(argv: &[&str]) -> Option<String> {
     cmd_output(argv).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 /// DDE Appearance1 的 dbus-send 公共参数前缀，集中维护以保证各调用的参数顺序一致。
 /// `print_reply` 对应个别调用点原本就不带 --print-reply 的历史差异，原样保留。
+#[cfg(not(windows))]
 fn appearance_dbus<'a>(method: &'a str, args: &[&'a str], print_reply: bool) -> Vec<&'a str> {
     let mut argv = vec![
         "dbus-send",
@@ -290,6 +284,7 @@ fn appearance_dbus<'a>(method: &'a str, args: &[&'a str], print_reply: bool) -> 
     argv
 }
 
+#[cfg(not(windows))]
 fn gv_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
@@ -298,6 +293,7 @@ fn gv_quote(s: &str) -> String {
 /// DBus 超时会把整段错误文本写进 wpIndex（如 `1+Did not receive a reply...`），
 /// dconfig 会据此判定整个 config.json 为非法值，桌面开机读不到壁纸而回退到
 /// 系统默认。所有写回恢复表的入口都先剔除这种脏条目。
+#[cfg(any(not(windows), test))]
 fn valid_monitor_name(mon: &str) -> bool {
     !mon.is_empty()
         && mon.len() <= 32
@@ -305,6 +301,7 @@ fn valid_monitor_name(mon: &str) -> bool {
 }
 
 /// 读取当前壁纸 URI 列表，用于写入后校验是否真正生效
+#[cfg(not(windows))]
 pub fn current_background_uris() -> Vec<String> {
     let out = cmd(&[
         "gsettings",
@@ -322,6 +319,7 @@ pub fn current_background_uris() -> Vec<String> {
 }
 
 /// 设置壁纸，DBus 优先，gsettings 保底。返回是否成功
+#[cfg(not(windows))]
 pub fn set_wallpaper(path: &Path) -> bool {
     let uri = format!("file://{}", path.display());
     let mut ok = false;
@@ -370,10 +368,7 @@ pub fn set_wallpaper(path: &Path) -> bool {
             true,
         ))
         .unwrap_or_default();
-        let stale = cur.is_empty()
-            || cur.contains("/usr/share/wallpapers/")
-            || cur.contains("/usr/share/backgrounds/")
-            || cur.contains("default_background");
+        let stale = cur.is_empty() || is_system_default_wallpaper(&cur);
         if !stale {
             break;
         }
@@ -403,8 +398,9 @@ pub fn set_wallpaper(path: &Path) -> bool {
 ///      判定整个配置非法），再把所有剩余条目（含 onlyIndex 兜底项）的 uri 统一
 ///      成当前壁纸后原子写回——这样无论 DDE 开机按哪一条恢复，拿到的都是上次
 ///      关机前那张。
+#[cfg(not(windows))]
 pub fn sync_dde_restore_wallpaper(uri: &str) {
-    let path = home_dir().join(".config/dde-appearance/config.json");
+    let path = restore_table_path();
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(_) => return, // 非 deepin / 恢复表尚未生成，跳过
@@ -457,6 +453,7 @@ pub fn sync_dde_restore_wallpaper(uri: &str) {
 /// 纯文件层清理恢复表：剔除 DBus 超时写进 wpIndex 的脏显示器名，并把所有剩余
 /// 条目（含 onlyIndex 兜底项）的 uri 统一成当前壁纸、custom 置 true。
 /// 不发任何 DBus 调用——开机兜底复查要用它，避免再触发 DDE 的 DBus 超时写脏。
+#[cfg(not(windows))]
 fn clean_restore_root(root: &mut serde_json::Value, uri: &str) {
     if let Some(groups) = root.as_array_mut() {
         let uri_key = "uri".to_string();
@@ -492,6 +489,7 @@ fn clean_restore_root(root: &mut serde_json::Value, uri: &str) {
     }
 }
 
+#[cfg(not(windows))]
 fn write_restore_root(path: &Path, root: &serde_json::Value) {
     if let Ok(text) = serde_json::to_string_pretty(root) {
         let tmp = path.with_extension("json.sync.tmp");
@@ -501,9 +499,16 @@ fn write_restore_root(path: &Path, root: &serde_json::Value) {
     }
 }
 
-#[cfg(not(windows))]
 fn restore_table_path() -> PathBuf {
     home_dir().join(".config/dde-appearance/config.json")
+}
+
+/// 判定系统默认壁纸 URI：DDE 自带壁纸或缺失壁纸，均视为「尚未换成本软件壁纸」。
+/// 三处判定（set_wallpaper 读回、恢复表脏数据、开机守护）统一复用，避免口径漂移。
+fn is_system_default_wallpaper(uri: &str) -> bool {
+    uri.contains("/usr/share/wallpapers/")
+        || uri.contains("/usr/share/backgrounds/")
+        || uri.contains("default_background")
 }
 
 /// 恢复表是否含脏数据：非法显示器名（DBus 超时错误文本）或指向系统壁纸的条目。
@@ -524,10 +529,7 @@ fn restore_table_is_dirty() -> bool {
         };
         for info in infos {
             if let Some(uri) = info.get("uri").and_then(|v| v.as_str()) {
-                if uri.contains("/usr/share/wallpapers/")
-                    || uri.contains("/usr/share/backgrounds/")
-                    || uri.contains("default_background")
-                {
+                if is_system_default_wallpaper(uri) {
                     return true;
                 }
             }
@@ -572,10 +574,7 @@ pub fn spawn_boot_restore_guard() {
                 true,
             ))
             .unwrap_or_default();
-            let stale = cur.is_empty()
-                || cur.contains("/usr/share/wallpapers/")
-                || cur.contains("/usr/share/backgrounds/")
-                || cur.contains("default_background");
+            let stale = cur.is_empty() || is_system_default_wallpaper(&cur);
             let dirty = restore_table_is_dirty();
             if !stale && !dirty {
                 break;
@@ -722,8 +721,8 @@ pub fn apply(index: i32, force: bool, cfg: &Config) -> Result<String, String> {
     }
 
     let mut state: State = load_state();
-    if !set_wallpaper(&dest) {
-        return Err("壁纸设置失败，DDE 接口与 gsettings 均不可用".into());
+    if !crate::platform::set_wallpaper(&dest) {
+        return Err(crate::platform::wallpaper_error_hint().into());
     }
 
     state.current_index = index;
@@ -763,8 +762,8 @@ pub fn apply_from_preview(
         return Err("壁纸文件不存在".into());
     }
     let mut state: State = load_state();
-    if !set_wallpaper(&dest) {
-        return Err("壁纸设置失败，DDE 接口与 gsettings 均不可用".into());
+    if !crate::platform::set_wallpaper(&dest) {
+        return Err(crate::platform::wallpaper_error_hint().into());
     }
     state.current_index = index;
     state.last_date = meta.enddate.clone();
@@ -915,6 +914,7 @@ pub fn restore_slideshow(raw: &str) -> bool {
     ok
 }
 
+#[cfg(not(windows))]
 pub fn notify(title: &str, body: &str) {
     // 0.2.87：通知开关已从界面与配置中移除，通知恒开启。
     let _ = Command::new("notify-send")
@@ -1099,8 +1099,13 @@ mod tests {
         assert!(setter.contains("if ok {\n        sync_dde_restore_wallpaper(&uri);\n    }"),
                 "set_wallpaper 成功后须同步 DDE 恢复表");
         assert!(setter.contains("GetCurrentWorkspaceBackground") &&
-                setter.contains("default_background"),
+                setter.contains("is_system_default_wallpaper(&cur)"),
                 "set_wallpaper 须读回 DDE 状态，空/系统默认时重试，防开机不重绘");
+        assert!(src.contains("fn is_system_default_wallpaper(uri: &str) -> bool") &&
+                src.contains("uri.contains(\"/usr/share/wallpapers/\")") &&
+                src.contains("uri.contains(\"/usr/share/backgrounds/\")") &&
+                src.contains("uri.contains(\"default_background\")"),
+                "系统默认壁纸判定须统一覆盖三类路径，避免三处口径漂移");
     }
 
     #[test]

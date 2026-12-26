@@ -256,11 +256,6 @@ fn spawn_qt_gallery(port: u16) -> bool {
             Some(s) => s,
             None => return false,
         };
-        // 未来系统若切到纯 Wayland 会话（Treeland），xcb 插件需依赖 XWayland。
-        // 留一条父进程日志，便于一眼判断画廊起不来是会话类型还是别的原因。
-        if std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland" {
-            eprintln!("[warn] Wayland 会话：画廊使用 xcb 插件，需 XWayland；面板打不开请切 X11 会话");
-        }
         use std::process::Stdio;
         #[cfg(windows)]
         let mut cmd = {
@@ -274,24 +269,34 @@ fn spawn_qt_gallery(port: u16) -> bool {
             } else {
                 std::path::PathBuf::from("pythonw.exe")
             };
-            let mut c = std::process::Command::new(py);
+            let mut c = crate::platform::win::silent_command(py);
             c.env("LITHESCAPE_APP_DIR", &app);
             if runtime.is_dir() {
-                let plugins = runtime.join("Lib\\site-packages\\PyQt5\\Qt\\plugins");
+                let sp = runtime.join("Lib\\site-packages\\PyQt5");
+                // 官方 PyQt5 wheel 把插件放在 Qt5/plugins、Qt DLL 放在 Qt5/bin；
+                // 旧版/自制运行时可能是 Qt/plugins，两者都兼容。
+                let qt_root = if sp.join("Qt5\\plugins").is_dir() {
+                    sp.join("Qt5")
+                } else {
+                    sp.join("Qt")
+                };
+                let plugins = qt_root.join("plugins");
                 if plugins.is_dir() {
                     c.env("QT_QPA_PLATFORM_PLUGIN_PATH", plugins.join("platforms"));
                     c.env("QT_PLUGIN_PATH", &plugins);
                 }
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 let mut paths = vec![runtime.clone()];
+                if qt_root.join("bin").is_dir() {
+                    // 让自带 Qt5 DLL 优先于系统 PATH 中其它版本 Qt，避免 ABI 冲突崩溃。
+                    paths.push(qt_root.join("bin"));
+                }
                 paths.extend(std::env::split_paths(&path));
                 if let Ok(joined) = std::env::join_paths(paths) {
                     c.env("PATH", joined);
                 }
             }
-            // CREATE_NO_WINDOW：即使退回系统 pythonw 也不闪控制台。
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x08000000);
+            // silent_command 已带 CREATE_NO_WINDOW：即使退回系统 pythonw 也不闪控制台。
             c
         };
         #[cfg(not(windows))]
@@ -553,9 +558,9 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
         let (ok, msg) = set_wallpaper(shared, idx, view);
         if !quiet {
             if ok {
-                bing::notify("壁纸已更新", &msg);
+                crate::platform::notify("壁纸已更新", &msg);
             } else {
-                bing::notify("设置失败", &msg);
+                crate::platform::notify("设置失败", &msg);
             }
         }
         json_response(stream, serde_json::json!({ "ok": ok, "msg": msg }));
@@ -827,6 +832,38 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "enabled": c.enabled,
             "paused": crate::smart_pause::is_paused(),
         }));
+    } else if path == "/autostart" {
+        // Windows 开机启动：读 HKCU\...\Run，前端据此回显功能设置里的开关。
+        #[cfg(windows)]
+        json_response(stream, serde_json::json!({
+            "supported": true,
+            "enabled": crate::platform::auto_start_enabled(),
+        }));
+        #[cfg(not(windows))]
+        json_response(stream, serde_json::json!({
+            "supported": false,
+            "enabled": false,
+        }));
+    } else if path == "/autostart/set" {
+        // 切换开机启动：持久化开关 + 同步注册表（参考轻格手写 AutoStartService）。
+        #[cfg(windows)]
+        {
+            let mut cfg = crate::config::load_auto_start();
+            if let Some(v) = query_param(&query, "enabled") {
+                cfg.enabled = parse_bool(&v);
+            }
+            let ok = crate::platform::set_auto_start(cfg.enabled);
+            crate::config::save_auto_start(&cfg);
+            json_response(stream, serde_json::json!({
+                "ok": ok,
+                "enabled": crate::platform::auto_start_enabled(),
+            }));
+        }
+        #[cfg(not(windows))]
+        json_response(stream, serde_json::json!({
+            "ok": false,
+            "enabled": false,
+        }));
     } else if path == "/citysearch" {
         // 城市名搜索：?q=<城市>，返回下拉候选
         let q = query_param(&query, "q").unwrap_or_default();
@@ -957,9 +994,9 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
                             d.last_date = chrono::Local::now().format("%Y%m%d").to_string();
                             crate::config::save_daily_mode(&d);
                         }
-                        crate::bing::notify("每日壁纸已更新", &msg);
+                        crate::platform::notify("每日壁纸已更新", &msg);
                     }
-                    Err(e) => crate::bing::notify("切换当日壁纸失败", &e),
+                    Err(e) => crate::platform::notify("切换当日壁纸失败", &e),
                 }
             });
         }
@@ -1324,6 +1361,7 @@ mod tests {
             busy: BusyState::default(),
             previews: Arc::new(std::sync::Mutex::new(Vec::new())),
             gallery_port: Arc::new(std::sync::Mutex::new(0)),
+            #[cfg(not(windows))]
             update_tx: None,
         }
     }
@@ -1661,6 +1699,8 @@ mod tests {
             "class SettingsFontRow", "self.set_time_font", "def _apply_time_font",
             "time_font_meta", "register_time_fonts", "/weathercfg/set?time_font=",
             "QFontDatabase.addApplicationFont",
+            // 2026-12-27：更换频率新增 15 分钟档位
+            "(15, \"15 分钟\")", "(30, \"30 分钟\")",
         ] {
             assert!(QT_GALLERY_SCRIPT.contains(marker), "缺少脚本标记: {}", marker);
         }
@@ -3124,8 +3164,22 @@ mod tests {
         let iss = include_str!("../installer/LitheScape.iss");
         let ps1 = include_str!("../build-windows.ps1");
 
-        assert!(plat.contains("pub fn app_dir()") && plat.contains("pub fn system_dark()"));
+        assert!(plat.contains("pub fn app_dir()") && plat.contains("pub fn system_dark()") &&
+                plat.contains("AppsUseLightTheme"),
+                "Windows「自动」界面模式须跟随 AppsUseLightTheme（默认应用模式）");
         assert!(win.contains("SPI_SETDESKWALLPAPER") && win.contains("acquire_single_instance"));
+        // Windows 通知与 Linux 对齐：全部用系统托盘气泡（NIF_INFO），字号随系统样式
+        assert!(win.contains("pub fn notify") && win.contains("pub fn notify_progress") &&
+                win.contains("NIF_INFO") && win.contains("NIM_MODIFY"),
+                "Windows 通知须使用系统托盘气泡，与 Linux 行为对齐");
+        assert!(!main_rs.contains("mod notify_win;") &&
+                main_rs.contains("updater::startup_hint(VERSION)"),
+                "Windows 启动更新检查须与 Linux 对齐");
+        // Windows 子进程一律静默启动（CREATE_NO_WINDOW），杜绝点击托盘菜单弹出大黑窗
+        assert!(win.contains("fn silent_command") && win.contains("CREATE_NO_WINDOW") &&
+                !updater.contains("Command::new(\"curl\")") &&
+                !updater.contains("Command::new(\"powershell\")"),
+                "Windows 外部命令须经 silent_command 静默启动，避免控制台黑窗");
         assert!(tray_win.contains("Shell_NotifyIconW") && tray_win.contains("dispatch_click"));
         assert!(updater_win.contains("launch_apply_helper") &&
                 updater_win.contains("/VERYSILENT"));
@@ -3133,19 +3187,124 @@ mod tests {
                 updater.contains("plausible_installer"));
         assert!(main_rs.contains("mod platform;") && main_rs.contains("mod tray_win;"));
         assert!(gal_rs.contains("pythonw.exe") && gal_rs.contains("LITHESCAPE_APP_DIR"));
-        // Qt 端 Windows 分支、标准文件对话框与天气浮层 WorkerW 层级
+        // Qt 端 Windows 分支、标准文件对话框与天气浮层桌面层级
         assert!(qt.contains("IS_WIN = (os.name == \"nt\")") &&
-                qt.contains("def _win_attach_workerw") &&
+                qt.contains("def _win_apply_desktop_zorder") &&
                 qt.contains("LITHESCAPE_APP_DIR") &&
                 qt.contains("GetForegroundWindow"));
+        // 点桌面空白处可靠关闭：Qt.Tool 的 QApplication.activeWindow() 会滞留在
+        // 画廊自身，Windows 失焦判定须以 Win32 前台窗口为准，并用 WindowFromPoint
+        // 处理分层窗口透明区域点击穿透；该分支必须早于 Linux 的 aw 判定。
+        assert!(qt.contains("def _win_cursor_on_own_window") &&
+                qt.contains("WindowFromPoint") && qt.contains("GetAncestor"),
+                "Windows 失焦判定须复核鼠标命中窗口，避免透明区穿透误保活");
+        let pos_win_fg = qt.find("if int(ctypes.windll.user32.GetForegroundWindow()) == self.win_id:")
+                .expect("Windows 失焦判定须直接使用 GetForegroundWindow");
+        let pos_aw = qt.find("if aw is not None and _is_descendant(self, aw):")
+                .expect("Linux 失焦判定须保留 activeWindow 分支");
+        assert!(pos_win_fg < pos_aw,
+                "Windows 前台窗口判定须先于 QApplication.activeWindow() 判定，避免点外部不关闭");
+        // 与 Linux 对齐：点击面板外关闭，单纯失焦（Alt+Tab / 通知）不关闭
+        assert!(qt.contains("def _win_poll_outside_click") &&
+                qt.contains("_win_outside_click_pending") &&
+                qt.contains("GetAsyncKeyState"),
+                "Windows 须以点击面板外判定关闭，不得仅因失焦收起画廊");
+        // 设置页当前壁纸卡长名自适应与 Linux 上游同源（13px 逐级缩至 9px，无 Windows 特例）
+        assert!(qt.contains("def _fit_cwc_name") &&
+                qt.contains("self.cwc_name.setStyleSheet(\"font-size:9px;\")") &&
+                !qt.contains("floor = 10 if IS_WIN else 9"),
+                "Windows 当前壁纸卡标题字号须与 Linux 上游一致，不设 Windows 下限特例");
+        // Windows 浅/深色配色采用系统 Fluent 色板 + DWM 强调色，与 Linux 上游分离
+        assert!(qt.contains("LIGHT_WIN") && qt.contains("DARK_WIN") &&
+                qt.contains("def _win_apps_dark") && qt.contains("def _win_system_accent") &&
+                qt.contains("AccentColor"),
+                "Windows 浅/深色配色须采用 Windows 系统配色与 DWM 强调色");
         // 用户级安装包（对齐 LitheTouch）与构建脚本版本单一来源
         assert!(iss.contains("PrivilegesRequired=lowest") &&
                 iss.contains("Programs\\LitheScape") &&
                 iss.contains("PrepareToInstall"));
+        // 安装包文案与轻格手写一致：目录已存在提示用「确定要」而非「一定要」
+        assert!(iss.contains("DirExists=文件夹：%n%n%1%n%n已经存在。您确定要安装到这个文件夹中吗？") &&
+                !iss.contains("您一定要安装到这个文件夹中吗"),
+                "安装包目录已存在提示须用「确定要」文案");
         assert!(ps1.contains("Cargo.toml") && ps1.contains("ISCC.exe") &&
-                ps1.contains(".sha256"));
+                ps1.contains(".sha256") &&
+                ps1.contains("fontengine=freetype") &&
+                ps1.contains("x86_64-pc-windows-gnu"));
         let ver = env!("CARGO_PKG_VERSION");
         assert!(iss.contains(&format!("#define AppVersion \"{ver}\"")),
                 "installer/LitheScape.iss 的 AppVersion 须与 Cargo.toml 一致");
+    }
+
+    #[test]
+    fn windows_auto_start_wired_end_to_end() {
+        // 开机启动（Windows 专属，参考轻格手写 AutoStartService）：
+        // 安装包默认写 HKCU\...\Run + 启动同步纠正路径 + 功能设置最后一项开关。
+        let cfg = include_str!("config.rs");
+        let plat = include_str!("platform.rs");
+        let win = include_str!("platform/win.rs");
+        let main_rs = include_str!("main.rs");
+        let gal_rs = include_str!("gallery.rs");
+        let qt = include_str!("gallery_qt.py");
+        let iss = include_str!("../installer/LitheScape.iss");
+
+        assert!(cfg.contains("pub struct AutoStartCfg") &&
+                cfg.contains("Self { enabled: true }"),
+                "开机启动开关须默认开启、独立持久化");
+        assert!(plat.contains("pub fn sync_auto_start()") &&
+                plat.contains("pub fn auto_start_enabled()") &&
+                plat.contains("pub fn set_auto_start("));
+        assert!(win.contains("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run") &&
+                win.contains("RegCreateKeyExW") &&
+                win.contains("RegSetValueExW") &&
+                win.contains("RegDeleteValueW"),
+                "开机启动须写 HKCU\\...\\Run，无需管理员权限");
+        assert!(main_rs.contains("platform::sync_auto_start()"),
+                "启动时须按持久化开关同步 Run 项");
+        assert!(gal_rs.contains("path == \"/autostart\"") &&
+                gal_rs.contains("path == \"/autostart/set\""),
+                "须提供开机启动读写接口");
+        assert!(qt.contains("IS_WIN") &&
+                qt.contains("http_json(\"/autostart\")") &&
+                qt.contains("/autostart/set?enabled=") &&
+                qt.contains("\"开机启动\"") &&
+                qt.contains("(self.set_autostart, \"set_autostart\")] if IS_WIN"),
+                "功能设置「壁纸设置」最后一项须为 Windows 开机启动开关");
+        assert!(iss.contains("[Registry]") &&
+                iss.contains("ValueName: \"LitheScape\"") &&
+                iss.contains("ValueData: \"\"\"{app}\\{#AppExeName}\"\"\"") &&
+                iss.contains("uninsdeletevalue"),
+                "安装包须默认写入开机启动且 Run 项指向用户实际选择的安装目录，卸载时清理");
+        assert!(iss.contains("DefaultDirName={code:GetDefaultInstallDir}") &&
+                iss.contains("UsePreviousAppDir=no") &&
+                iss.contains("function GetDefaultInstallDir(Param: String): String") &&
+                iss.contains("function CanWriteToDir(const Dir: String): Boolean") &&
+                iss.contains("D:\\LitheSoft\\LitheScape"),
+                "默认安装目录须为 D:\\LitheSoft\\LitheScape，D 盘不可用时回退用户目录并检测写权限");
+    }
+
+    #[test]
+    fn windows_update_helper_uses_actual_install_dir() {
+        // 更新助手与版本读取必须跟随用户实际安装目录（默认 D:\LitheSoft\LitheScape，
+        // 也支持自定义 /DIR 与便携运行），不得写死旧版 %LOCALAPPDATA%\Programs\LitheScape。
+        let plat = include_str!("platform.rs");
+        let win = include_str!("platform/win.rs");
+        let updater_win = include_str!("updater_win.rs");
+        let tray_win = include_str!("tray_win.rs");
+
+        assert!(plat.contains("pub fn app_dir()") &&
+                plat.contains("current_exe()") &&
+                plat.contains("runtime") && plat.contains("lithescape.ico"),
+                "安装目录须优先从当前运行 exe 推导，兼容自定义/便携安装");
+        assert!(updater_win.contains("pub fn installed_exe()") &&
+                updater_win.contains("crate::platform::current_exe()") &&
+                updater_win.contains("crate::platform::app_dir()") &&
+                updater_win.contains("format!(\"/DIR={}\""),
+                "更新助手须读取用户实际安装目录，并以 /DIR 覆盖安装、启动同目录新版");
+        assert!(!win.contains("GetFileVersionInfoW"),
+                "Windows 更新不依赖 dpkg 版本轮询，新版已移除未使用的版本读取死代码");
+        assert!(tray_win.contains("crate::tray::") &&
+                !tray_win.contains("const ID_NOW"),
+                "托盘菜单 ID 须与 Linux 侧共用同一份定义，防止重复漂移");
     }
 }

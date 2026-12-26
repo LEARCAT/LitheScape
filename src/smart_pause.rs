@@ -5,6 +5,7 @@
 //! 暂停状态放在进程内原子量里，轮播线程只读；仅在恢复时读写一次收藏轮播配置，
 //! 把计时起点顺延暂停时长。
 
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -20,6 +21,7 @@ pub fn is_paused() -> bool {
 }
 
 /// 从 `xprop -root _NET_ACTIVE_WINDOW` 的输出里取窗口 id。
+#[cfg(not(windows))]
 fn parse_active_window(out: &str) -> Option<String> {
     let hex = out.split('#').nth(1)?.trim().split_whitespace().next()?;
     if hex.starts_with("0x") && hex.len() > 2 {
@@ -30,6 +32,7 @@ fn parse_active_window(out: &str) -> Option<String> {
 }
 
 /// 读取当前活动窗口的 _NET_WM_STATE 文本。
+#[cfg(not(windows))]
 fn active_window_state() -> Option<String> {
     let out = Command::new("xprop")
         .args(["-root", "_NET_ACTIVE_WINDOW"])
@@ -50,13 +53,23 @@ fn active_window_state() -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// xprop 的 _NET_WM_STATE 属性是否表示最大化或全屏（纯函数，便于单测）。
+fn is_maximized_state(props: &str) -> bool {
+    props.contains("_NET_WM_STATE_MAXIMIZED_HORZ")
+        || props.contains("_NET_WM_STATE_MAXIMIZED_VERT")
+        || props.contains("_NET_WM_STATE_FULLSCREEN")
+}
+
 /// 当前活动窗口是否最大化（全屏也视为最大化）。
+/// Windows 直接走 Win32 实现；Linux 由 active_window_state + is_maximized_state 判定。
+#[cfg(windows)]
 pub fn detect() -> bool {
-    active_window_state().map(|props| {
-        props.contains("_NET_WM_STATE_MAXIMIZED_HORZ")
-            || props.contains("_NET_WM_STATE_MAXIMIZED_VERT")
-            || props.contains("_NET_WM_STATE_FULLSCREEN")
-    }).unwrap_or(false)
+    crate::platform::win::is_active_window_maximized()
+}
+
+#[cfg(not(windows))]
+pub fn detect() -> bool {
+    active_window_state().map(|props| is_maximized_state(&props)).unwrap_or(false)
 }
 
 /// 切换暂停状态。恢复时把收藏轮播的计时起点往后推同样的时长，
@@ -113,9 +126,9 @@ pub fn spawn_smart_pause() {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
-    use super::*;
+    use super::{is_maximized_state, parse_active_window};
 
     #[test]
     fn parse_window_and_maximized_state() {
@@ -128,11 +141,15 @@ mod tests {
             "_NET_WM_STATE(ATOM) = _NET_WM_STATE_MAXIMIZED_VERT\n",
             "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN\n",
         ] {
-            assert!(state.contains("_NET_WM_STATE_MAXIMIZED_HORZ")
-                || state.contains("_NET_WM_STATE_MAXIMIZED_VERT")
-                || state.contains("_NET_WM_STATE_FULLSCREEN"));
+            assert!(is_maximized_state(state), "应判定为最大化/全屏: {state:?}");
         }
-        assert!(! "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FOCUSED\n".contains("MAXIMIZED"));
+        for normal in [
+            "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FOCUSED\n",
+            "_NET_WM_STATE(ATOM) = _NET_WM_STATE_HIDDEN\n",
+            "",
+        ] {
+            assert!(!is_maximized_state(normal), "不应判定为最大化: {normal:?}");
+        }
     }
 
     #[test]

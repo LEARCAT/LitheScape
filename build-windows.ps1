@@ -10,6 +10,10 @@
     4. 调用 ISCC.exe 编译出 LitheScapeSetup-<version>.exe
     5. 生成同名 .sha256 校验文件，供 Windows 更新器下载后校验
 
+.PARAMETER Target
+    编译目标三元组。不传时自动探测已安装 target，优先 x86_64-pc-windows-gnu
+    （便携 MinGW 工具链），否则 x86_64-pc-windows-msvc。
+
 .PARAMETER RuntimeDir
     预先准备好的 Windows Python + PyQt5 运行时目录（内含 pythonw.exe 与 PyQt5）。
     不传时尝试用 -PythonExe 现场创建 venv 并安装 PyQt5。
@@ -21,7 +25,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Target = 'x86_64-pc-windows-msvc',
+    [string]$Target = '',
     [string]$IsccPath = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
     [string]$RuntimeDir = '',
     [string]$PythonExe = '',
@@ -49,6 +53,16 @@ if ($cargoToml -match '(?m)^\s*version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
 $issText = Get-Content $iss -Raw
 if ($issText -notmatch ('#define AppVersion "' + [regex]::Escape($version) + '"')) {
     throw "installer/LitheScape.iss 的 AppVersion 与 Cargo.toml ($version) 不一致"
+}
+if (-not $Target) {
+    $installed = @(& rustup target list --installed 2>$null)
+    if ($installed -contains 'x86_64-pc-windows-gnu') {
+        $Target = 'x86_64-pc-windows-gnu'
+    } elseif ($installed -contains 'x86_64-pc-windows-msvc') {
+        $Target = 'x86_64-pc-windows-msvc'
+    } else {
+        $Target = 'x86_64-pc-windows-gnu'
+    }
 }
 Write-Host "版本: $version  |  目标: $Target"
 
@@ -121,6 +135,16 @@ $pyQt5 = Get-ChildItem -LiteralPath $rtDir -Filter 'PyQt5' -Directory -Recurse |
 if (-not $pyQt5) { throw '运行时中缺少 PyQt5' }
 Write-Host "Python: $($pythonw.FullName)"
 Write-Host "PyQt5 : $($pyQt5.FullName)"
+
+# Qt5 默认 GDI 引擎在分层窗口上仅灰度抗锯齿；强制 FreeType 与 Linux 清晰度一致。
+# 写在 pythonw.exe 同目录，Qt 启动时自动读取；不依赖预置 RuntimeDir 是否带此文件。
+Write-Step '写入 Qt 字体引擎配置（FreeType）'
+$qtConf = Join-Path $pythonw.DirectoryName 'qt.conf'
+[System.IO.File]::WriteAllText(
+    $qtConf,
+    "[Platforms]`nWindowsArguments = fontengine=freetype`n",
+    (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "qt.conf: $qtConf"
 
 Write-Step '编译 Inno Setup 安装包'
 if (-not (Test-Path -LiteralPath $IsccPath)) { throw "找不到 ISCC.exe: $IsccPath" }

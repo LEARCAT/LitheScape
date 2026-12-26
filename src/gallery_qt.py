@@ -9,7 +9,7 @@
     show\tall      显示并切到「每日壁纸」（必应壁纸）
     show\tfav      显示并切到「我的收藏」
     quit           退出进程
-窗口失焦即 hide()（保留图片在内存），再点托盘 show() 唤回，毫秒级。
+点击面板外即 hide()（保留图片在内存），再点托盘 show() 唤回，毫秒级；Windows 下单纯失焦（Alt+Tab / 通知）不关闭，与 Linux 对齐。
 """
 import sys
 import re
@@ -54,6 +54,14 @@ BASE = "http://127.0.0.1:%d" % PORT
 #   Windows : {app}（由 LITHESCAPE_APP_DIR 传入，含 icons/fonts/runtime），
 #            %APPDATA%\LitheScape，%LOCALAPPDATA%\LitheScape
 IS_WIN = (os.name == "nt")
+# 画廊与天气卡片的默认字体：Linux 随包 Noto Sans CJK SC，Windows 显式用
+# 系统自带的微软雅黑（Microsoft YaHei UI），避免写 Linux 字体名后静默回退
+# 到不确定的系统默认字体。大号时间数字另用系统自带细体 Microsoft YaHei UI Light，
+# 贴近 Linux Noto Sans CJK SC ExtraLight(200) 的细笔画。
+DEFAULT_UI_FONT = "Microsoft YaHei UI" if IS_WIN else "Noto Sans CJK SC"
+DEFAULT_TIME_FONT = "Microsoft YaHei UI Light" if IS_WIN else "Noto Sans CJK SC"
+
+
 _APP_DIR = os.environ.get("LITHESCAPE_APP_DIR", "")
 if IS_WIN:
     if not _APP_DIR:
@@ -147,7 +155,10 @@ def refresh_row_icon(row):
 # 强调色从旧的暗青 #2a7f9e 改为契约亮蓝 #308CC6：效果图的开关/选中态/按钮
 # 全是这个亮蓝，旧值偏暗发灰是「实际效果和设计稿差很大」的主因之一。
 LIGHT = {
-    "bg": "#EFEFEF", "surface": "#ffffff", "text": "#1A1A1A", "muted": "#707070",
+    "bg": "#EFEFEF", "surface": "#ffffff", "text": "#1A1A1A",
+    # 次要文字沿用 Linux 上游 #5A5A5A：启用 FreeType + 全 hinting 后，
+    # 灰字在 Windows 分层窗口上同样清晰，无需再改黑补偿（保持跨端配色一致）。
+    "muted": "#5A5A5A",
     "border": "#D6D6D6", "border_soft": "#E8E8E8", "border_strong": "#C9C9C9",
     "accent": "#308CC6", "accent2": "#60A8D8",
     "btn": "#f4f6f8", "btn_hover": "#e7ebef", "thumb": "#e8ecf0",
@@ -182,7 +193,8 @@ THEME_COLOR_PALETTE = {k: (a, b) for k, _n, a, b in THEME_COLORS}
 THEME_COLOR_ALIAS = {"teal": "green", "violet": "purple"}
 
 DARK = {
-    "bg": "#14161A", "surface": "#202328", "text": "#F2F4F8", "muted": "#8A909C",
+    "bg": "#14161A", "surface": "#202328", "text": "#F2F4F8",
+    "muted": "#8A909C",
     "border": "#343840", "border_soft": "#2E323C", "border_strong": "#454B56",
     "accent": "#3B8AF5", "accent2": "#5CA5FA",
     "btn": "#262a31", "btn_hover": "#333842", "thumb": "#2a2e35",
@@ -191,6 +203,34 @@ DARK = {
     "surface_alt": "#262A31",
     "addcard": "#596672", "addcard_fill": "#22272e",
 }
+
+# Windows 侧「浅色 / 深色」采用 Windows 系统 Fluent 配色，与系统风格统一；
+# Linux 侧继续沿用上游 LIGHT / DARK。默认强调色随系统 DWM AccentColor 动态读取
+# （见 _win_system_accent），手选「主题颜色」仍可覆盖。
+LIGHT_WIN = dict(LIGHT)
+LIGHT_WIN.update({
+    "bg": "#F3F3F3", "surface": "#FFFFFF", "text": "#1A1A1A",
+    "muted": "#5C5C5C",
+    "border": "#E5E5E5", "border_soft": "#F0F0F0", "border_strong": "#C9C9C9",
+    "accent": "#0078D4", "accent2": "#4CC2FF",
+    "btn": "#FFFFFF", "btn_hover": "#F3F3F3", "thumb": "#E8E8E8",
+    "navbg": (243, 243, 243, 230),
+    "shadow": (0, 0, 0, 36),
+    "surface_alt": "#F9F9F9",
+    "addcard": "#8A8A8A", "addcard_fill": "#FAFAFA",
+})
+DARK_WIN = dict(DARK)
+DARK_WIN.update({
+    "bg": "#202020", "surface": "#2B2B2B", "text": "#FFFFFF",
+    "muted": "#A6A6A6",
+    "border": "#3F3F3F", "border_soft": "#333333", "border_strong": "#5C5C5C",
+    "accent": "#60CDFF", "accent2": "#9BE2FF",
+    "btn": "#333333", "btn_hover": "#404040", "thumb": "#3F3F3F",
+    "navbg": (32, 32, 32, 225),
+    "shadow": (0, 0, 0, 120),
+    "surface_alt": "#262626",
+    "addcard": "#767676", "addcard_fill": "#262626",
+})
 
 # 当前规格（0.2.89）：窗口 360×520，缩略图四列四行正好铺满。
 # 标题栏 32 + 大图(stage 自适应) + 底部栏(缩略图/设置区)，三段导航 56px 内嵌在底部栏。
@@ -201,7 +241,7 @@ WIN_W, WIN_H = 360, 520
 # /usr/share/fonts/truetype/lithescape/。
 TimeFont = namedtuple("TimeFont", "key label family weight bundled")
 TIME_FONTS = [
-    TimeFont("default",   "系统默认",   "Noto Sans CJK SC", 200, True),
+    TimeFont("default",   "系统默认",   DEFAULT_TIME_FONT, 200, True),
     TimeFont("led",       "数码字体",   "LED",              400, False),
     TimeFont("orbitron",  "科幻机甲",   "Orbitron",         500, False),
     TimeFont("sharetech", "科技终端",   "Share Tech Mono",  400, False),
@@ -596,7 +636,10 @@ def paint_value_with_arrow(painter, rect, text, font, color, arrow_color=None,
     # 灰度抗锯齿，所以别处都干净。这里复制一份字体关掉子像素（不影响其它文字），
     # 实测彩边像素 462→0。
     font = QFont(font)
-    font.setStyleStrategy(font.styleStrategy() | QFont.NoSubpixelAntialias)
+    # Windows 走 FreeType 透明分层窗口本身就是灰度抗锯齿，
+    # 不再额外改 styleStrategy，保持与左侧 QLabel 完全同一套字体属性。
+    if not IS_WIN:
+        font.setStyleStrategy(font.styleStrategy() | QFont.NoSubpixelAntialias)
     fm = QFontMetricsF(font)
     painter.setFont(font)
     text = text or ""
@@ -757,12 +800,59 @@ def heart_shape(size):
     return p
 
 
-def system_window_radius():
-    """读取 deepin 系统窗口圆角半径（dtk-window-radius），异常回退 8。
+def _win_reg_dword(subkey, value):
+    """读取 HKCU 下 REG_DWORD，失败返回 None（仅 Windows 调用）。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as k:
+            v, _ = winreg.QueryValueEx(k, value)
+            return int(v)
+    except Exception:
+        return None
 
-    0.2.89：用户要求面板四角「用系统本身的圆角」。deepin 控制中心把系统
-    窗口圆角存在 org.deepin.xsettings dtk-window-radius（本机为 8）；非 deepin
-    环境或 gsettings 不可用时回退 8，保持与系统观感一致。
+
+def _win_apps_dark():
+    """Windows「界面模式 = 自动」跟随默认应用模式 AppsUseLightTheme（0=深色）。
+
+    与 SystemUsesLightTheme（任务栏 / 开始菜单）区分开：用户希望在「自定义颜色模式」
+    下画廊跟随应用外观，而不是任务栏外观。
+    """
+    v = _win_reg_dword(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme")
+    return v == 0 if v is not None else False
+
+
+def _win_system_accent(dark=False):
+    """读取 Windows 系统强调色（DWM AccentColor，ABGR），返回 (accent, accent2)。
+
+    按明暗做轻度对比度适配，对应 Windows 自己生成的浅/深强调色变体；
+    注册表不可用时回退 Windows 默认蓝。
+    """
+    v = _win_reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
+    if v is None:
+        return ("#0078D4", "#4CC2FF") if not dark else ("#60CDFF", "#9BE2FF")
+    rgb = (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
+
+    def _mix(target, ratio):
+        return tuple(int(round(c * (1 - ratio) + t * ratio))
+                     for c, t in zip(rgb, target))
+
+    lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    if dark:
+        base = rgb if lum >= 130 else _mix((255, 255, 255), min(0.55, (130 - lum) / 220))
+        second = tuple(int(round(c * 0.75 + 255 * 0.25)) for c in base)
+    else:
+        base = rgb if lum <= 175 else _mix((0, 0, 0), min(0.45, (lum - 175) / 180))
+        second = tuple(int(round(c * 0.70 + 255 * 0.30)) for c in base)
+    return ("#%02X%02X%02X" % base, "#%02X%02X%02X" % second)
+
+
+def system_window_radius():
+    """读取系统窗口圆角半径，异常回退 8。
+
+    Windows 11 系统窗口圆角为 8px；deepin 控制中心把系统圆角存在
+    org.deepin.xsettings dtk-window-radius（本机为 8）；不可用时回退 8。
     """
     if IS_WIN:
         return 8
@@ -2107,7 +2197,7 @@ class AlertPill(QLabel):
         self._fg = QColor(fg)
         self._bg = QColor(bg)
         f = QFont(self.font())
-        f.setPixelSize(max(1, int(size)))
+        f.setPixelSize(max(1, size))
         # 不加粗：普通字重在黄底上更清晰，粗体糊成一团（用户反馈）。
         try:
             f.setWeight(_qt_weight(400))
@@ -2259,7 +2349,7 @@ class WeatherOverlay(QWidget):
         # 引擎进入异常状态。先设 QFont 再设不含 font-weight 的 QSS，字号一致。
         try:
             f = QFont(w.font())
-            f.setPixelSize(max(1, int(size)))
+            f.setPixelSize(max(1, size))
             f.setWeight(_qt_weight(weight))
             w.setFont(f)
         except Exception:
@@ -2274,10 +2364,12 @@ class WeatherOverlay(QWidget):
         eff = w.graphicsEffect()
         if not isinstance(eff, QGraphicsDropShadowEffect):
             eff = QGraphicsDropShadowEffect(w)
-            eff.setColor(QColor(0, 0, 0, 200))
-            eff.setOffset(0, 1)
-            eff.setBlurRadius(4)
             w.setGraphicsEffect(eff)
+        # 浅色壁纸上纯白文字对比度很低：与导航箭头一致，用更重的环绕深色柔光
+        # 描边（offset=0 让四边均匀、blur=5 覆盖字形边缘），不改卡片通透背景。
+        eff.setColor(QColor(0, 0, 0, 235))
+        eff.setOffset(0, 0)
+        eff.setBlurRadius(5)
 
     def __init__(self, app, port):
         super().__init__()
@@ -4005,72 +4097,53 @@ class WeatherOverlay(QWidget):
         except Exception:
             return None
 
-    def _win_attach_workerw(self):
-        """Windows：把天气浮层挂到 Explorer 的 WorkerW，实现「壁纸之上、应用之下」。
+    def _win_apply_desktop_zorder(self):
+        """Windows：把天气浮层放在「桌面之上、普通应用窗口之下」。
 
-        经典 WorkerW 注入法：
-          1. 找到 Progman，发 0x052C 让 Explorer 创建 WorkerW 层；
-          2. EnumWindows 找到承载 SHELLDLL_DefView 的 WorkerW，取其后的 WorkerW
-             作为宿主（找不到则回退 Progman）；
-          3. 去掉 WS_EX_APPWINDOW、加 WS_EX_TOOLWINDOW（不进任务栏、不抢焦点），
-             再 SetParent 到宿主。WorkerW 位于壁纸之上、普通应用窗口之下，
-             且「显示桌面」不会把它最小化，等价于 Linux 的 EWMH BELOW。
-        挂载成功后不再重复；失败时允许后续 tick 重试（Explorer 可能尚未就绪）。
+        不能跨进程 SetParent 到 Explorer 的 Progman/WorkerW：Qt 的
+        WA_TranslucentBackground 在 Windows 上是 WS_EX_LAYERED 分层窗口，
+        跨进程挂成子窗口后 DWM 不再合成其内容，卡片整块透明（右上角只剩空白，
+        实测 Progman 与 WorkerW 两种宿主都如此）。
+
+        改为保持顶层窗口 + WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE，再用 SetWindowPos
+        把自己插到 Progman 之上：仍在桌面层之上（显示桌面时可见），而普通应用
+        窗口位于其上方。每秒重发可对抗 Explorer 重排桌面层级。
         """
-        if not IS_WIN or getattr(self, "_workerw_done", False):
+        if not IS_WIN:
             return False
         try:
             u32 = ctypes.windll.user32
             u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
             u32.FindWindowW.restype = ctypes.c_void_p
-            u32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                                          ctypes.c_wchar_p, ctypes.c_wchar_p]
-            u32.FindWindowExW.restype = ctypes.c_void_p
-            u32.SendMessageTimeoutW.argtypes = [
-                ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
-            u32.SendMessageTimeoutW.restype = ctypes.c_void_p
-            u32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            u32.SetParent.restype = ctypes.c_void_p
-            u32.GetParent.argtypes = [ctypes.c_void_p]
-            u32.GetParent.restype = ctypes.c_void_p
             u32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
             u32.SetWindowLongPtrW.restype = ctypes.c_void_p
             u32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
             u32.GetWindowLongPtrW.restype = ctypes.c_void_p
-            u32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            u32.EnumWindows.restype = ctypes.c_bool
+            u32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            u32.SetWindowPos.restype = ctypes.c_bool
 
             progman = u32.FindWindowW("Progman", None)
             if not progman:
                 return False
-            res = ctypes.c_void_p()
-            u32.SendMessageTimeoutW(progman, 0x052C, 0, 0, 0x0001, 1000,
-                                    ctypes.byref(res))
-
-            found = []
-            CB = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-            def _cb(hwnd, _lparam):
-                if u32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None):
-                    nxt = u32.FindWindowExW(None, hwnd, "WorkerW", None)
-                    found.append(nxt if nxt else hwnd)
-                return True
-            u32.EnumWindows(CB(_cb), 0)
-
-            host = found[0] if found else progman
             hwnd = ctypes.c_void_p(int(self.winId()))
             GWL_EXSTYLE = -20
             WS_EX_TOOLWINDOW = 0x00000080
             WS_EX_APPWINDOW = 0x00040000
+            WS_EX_NOACTIVATE = 0x08000000
             style = int(u32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) or 0)
-            style = (style & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
-            u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ctypes.c_void_p(style))
-            u32.SetParent(hwnd, ctypes.c_void_p(host))
-            if int(u32.GetParent(hwnd) or 0) == int(host):
+            new_style = (style & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            if new_style != style:
+                u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ctypes.c_void_p(new_style))
+            # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            ok = u32.SetWindowPos(hwnd, ctypes.c_void_p(progman),
+                                  0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+            if ok:
                 self._workerw_done = True
                 return True
         except Exception:
-            _write_exception("_win_attach_workerw")
+            _write_exception("_win_apply_desktop_zorder")
         return False
 
     def _set_below(self, on):
@@ -4080,10 +4153,10 @@ class WeatherOverlay(QWidget):
         浮层就从「应用之下」变成「应用之上」盖住窗口。Qt 的 setWindowFlags
         重设也无效；只有直接发 EWMH ClientMessage（等价于 wmctrl -b add,below）
         才能可靠恢复。on=True 加 BELOW，on=False 去 BELOW。
-        Windows 下改为挂载 WorkerW（壁纸之上、应用之下）。
+        Windows 下改为把顶层窗口插到 Progman 之上（详见 _win_apply_desktop_zorder）。
         """
         if IS_WIN:
-            self._win_attach_workerw()
+            self._win_apply_desktop_zorder()
             return
         x = self._init_x11()
         if not x:
@@ -4133,12 +4206,8 @@ class WeatherOverlay(QWidget):
         无需此守护。
         """
         if IS_WIN:
-            # Explorer 刚启动时 WorkerW 可能尚未就绪，每秒重试挂载直到成功。
-            if not getattr(self, "_workerw_done", False):
-                tick = getattr(self, "_win_attach_tick", 0) + 1
-                self._win_attach_tick = tick
-                if tick % 60 == 0:
-                    self._win_attach_workerw()
+            # 每秒重发「桌面之上、应用之下」的 Z 序，对抗 Explorer 桌面层重排。
+            self._win_apply_desktop_zorder()
             return
         # 配置关闭时不去打扰（用户主动隐藏，尊重设置）。
         try:
@@ -4541,7 +4610,9 @@ class ValueArrowButton(QPushButton):
         c = getattr(self.window(), "c", getattr(self, "_c", {}))
         if not isinstance(c, dict):
             c = {}
-        color = c.get("accent", "#308CC6") if self.underMouse() else c.get("muted", "#707070")
+        # 右侧值与设计稿一致用次要灰（FreeType 下 Windows 也清晰）
+        default_val = "muted"
+        color = c.get("accent", "#308CC6") if self.underMouse() else c.get(default_val, "#707070")
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         # QSS 里 segvalue 是 background:transparent，Qt 重绘前不会擦掉旧像素；
@@ -4674,10 +4745,11 @@ class SettingsSegment(QWidget):
     def apply_colors(self, c):
         self.c = c
         apply_row_labels(self, c)
+        val_color = c["muted"]
         self.value_btn.setStyleSheet(
             "QPushButton#segvalue { background:transparent; border:0; "
             "color:%s; font-size:12px; padding:4px 2px; text-align:right; }"
-            "QPushButton#segvalue:hover { color:%s; }" % (c["muted"], c["accent"]))
+            "QPushButton#segvalue:hover { color:%s; }" % (val_color, c["accent"]))
         # QSS 字体生效后按最终字号重算按钮宽度，避免首帧量小了裁字。
         self.value_btn.set_value_text(self.value_btn._value_text)
         refresh_row_icon(self)
@@ -4936,7 +5008,8 @@ class RoundedCombo(QComboBox):
         le = self.lineEdit()
         font = le.font() if le is not None else self.font()
         c = getattr(self.window(), "c", getattr(self, "_c", {}))
-        color = c.get("muted", "#707070") if isinstance(c, dict) else "#707070"
+        default_val = "muted"
+        color = c.get(default_val, "#707070") if isinstance(c, dict) else "#707070"
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         paint_value_with_arrow(p, self.rect(), text, font, color,
@@ -5047,9 +5120,10 @@ def _apply_settings_combo_colors(row, c):
     # 设计稿：右侧值用次要文字灰（#707070），不是强调蓝、也不是主文字黑。
     # QComboBox 的显示文字由 item 委托按 palette 绘制，QSS color 不一定生效，
     # 故显式改 palette 的 WindowText/ButtonText，确保值稳定为灰色。
+    _val_color = c["muted"]
     _pal = row.combo.palette()
-    _pal.setColor(QPalette.WindowText, QColor(c["muted"]))
-    _pal.setColor(QPalette.ButtonText, QColor(c["muted"]))
+    _pal.setColor(QPalette.WindowText, QColor(_val_color))
+    _pal.setColor(QPalette.ButtonText, QColor(_val_color))
     row.combo.setPalette(_pal)
     # 0.2.87：值统一「文字 ›」紧凑贴右，与 SettingsSegment 的壁纸仓库行一致。
     # 原生 drop-down 占 14px 会让值文字离右边缘一截；箭头已并入 lineEdit 文本，
@@ -5066,7 +5140,7 @@ def _apply_settings_combo_colors(row, c):
         "QComboBox#setcombo::drop-down { subcontrol-origin:padding; "
         "subcontrol-position:right center; width:0px; border:0; }"
         "QComboBox#setcombo::down-arrow { image:none; width:0px; height:0px; }"
-        % (c["surface"], c["muted"], c["surface"], c["muted"]))
+        % (c["surface"], _val_color, c["surface"], _val_color))
     # QSS 已把 lineEdit 字体设为 12px，构造期按默认字体算的宽度偏小，
     # 这里按最终字体重算，避免右对齐时左侧文字被裁（「30 分钟」只剩「分钟」）。
     row.combo.fit_value_width()
@@ -5392,14 +5466,20 @@ class Gallery(QWidget):
         self._data_ts = 0.0
         self._focus_grace_until = 0.0
         self.c = LIGHT
-        # 0.2.81：记录系统主题/强调色，供「跟随系统」模式使用。
+        # 0.2.81：记录系统主题/强调色，供「自动」模式使用。
+        # Windows 下以注册表 AppsUseLightTheme / DWM AccentColor 为准，避免
+        # Qt5 经典调色板不随系统深浅色变化导致首帧配色闪错。
         try:
-            pal = QApplication.instance().palette()
-            hc = pal.color(QPalette.Highlight)
-            self._system_accent = hc.name()
-            self._system_dark = (pal.color(QPalette.Window).lightness() < 128)
+            if IS_WIN:
+                self._system_accent = _win_system_accent(False)[0]
+                self._system_dark = _win_apps_dark()
+            else:
+                pal = QApplication.instance().palette()
+                hc = pal.color(QPalette.Highlight)
+                self._system_accent = hc.name()
+                self._system_dark = (pal.color(QPalette.Window).lightness() < 128)
         except Exception:
-            self._system_accent = "#308CC6"
+            self._system_accent = "#0078D4" if IS_WIN else "#308CC6"
             self._system_dark = False
         self.thumb_cards = []
         self.thumb_w = 92
@@ -5495,8 +5575,11 @@ class Gallery(QWidget):
         self.win_min.clicked.connect(self.hide)
         self.win_close.clicked.connect(self.hide)
         # 旧浏览器版 CSS 用 px，Qt 默认点大小会偏大；统一按像素字号。
-        font = QFont("Noto Sans CJK SC")
+        font = QFont(DEFAULT_UI_FONT)
         font.setPixelSize(12)
+        if IS_WIN:
+            # 配合 runtime/qt.conf 的 FreeType 引擎，中文小字启用全 hinting。
+            font.setHintingPreference(QFont.PreferFullHinting)
         self.setFont(font)
         self.app.setFont(font)
 
@@ -5766,17 +5849,25 @@ class Gallery(QWidget):
             pass
 
     def apply_theme(self, dark, accent_override=None):
-        c = dict(DARK if dark else LIGHT)
-        # 0.2.89：深色面板走纯黑白灰，主题颜色设置在深色下无效。
-        # 之前 DARK 板 accent 是蓝色 #3B8AF5，且主题色偏好会继续覆盖，
-        # 与「深色=黑白质感」冲突。深色统一用中性灰白高亮。
-        if dark:
-            c["accent"] = "#D8DCE3"
-            c["accent2"] = "#AEB4BF"
-        elif accent_override:
-            # 0.2.81：浅色下主题颜色可覆盖强调色。
-            c["accent"] = accent_override[0]
-            c["accent2"] = accent_override[1]
+        if IS_WIN:
+            c = dict(DARK_WIN if dark else LIGHT_WIN)
+            # Windows 浅/深均跟随系统强调色；手选「主题颜色」可覆盖。
+            if accent_override:
+                c["accent"], c["accent2"] = accent_override
+            else:
+                c["accent"], c["accent2"] = _win_system_accent(dark)
+        else:
+            c = dict(DARK if dark else LIGHT)
+            # 0.2.89：Linux 深色面板走纯黑白灰，主题颜色设置在深色下无效。
+            # 之前 DARK 板 accent 是蓝色 #3B8AF5，且主题色偏好会继续覆盖，
+            # 与「深色=黑白质感」冲突。深色统一用中性灰白高亮。
+            if dark:
+                c["accent"] = "#D8DCE3"
+                c["accent2"] = "#AEB4BF"
+            elif accent_override:
+                # 0.2.81：浅色下主题颜色可覆盖强调色。
+                c["accent"] = accent_override[0]
+                c["accent2"] = accent_override[1]
         # 0.2.87：视觉圆角按区域固定，不再随「窗口圆角」选项漂移：
         #   面板四角   = 系统窗口圆角（dtk-window-radius，deepin 默认 8px）
         #   壁纸页内部 = 柔和档：大图 10px / 缩略图 4px
@@ -6038,6 +6129,13 @@ class Gallery(QWidget):
             favcfg = http_json("/favcfg") or {}
         except Exception:
             favcfg = {}
+        # Windows 专属：开机启动（HKCU\...\Run），Linux 版不显示此项。
+        autostart = {}
+        if IS_WIN:
+            try:
+                autostart = http_json("/autostart") or {}
+            except Exception:
+                autostart = {}
         try:
             ver = (http_json("/version") or {}).get("version", APP_VERSION)
         except Exception:
@@ -6054,8 +6152,8 @@ class Gallery(QWidget):
             prefs.get("fav_mode", "order"), c)
         self.set_mode.changed.connect(self._on_fav_mode_change)
         freq_opts = [(v, t) for v, t in (
-            (30, "30 分钟"), (60, "1 小时"), (180, "3 小时"), (360, "6 小时"),
-            (720, "12 小时"), (1440, "1 天"))]
+            (15, "15 分钟"), (30, "30 分钟"), (60, "1 小时"), (180, "3 小时"),
+            (360, "6 小时"), (720, "12 小时"), (1440, "1 天"))]
         cur_freq = int(favcfg.get("interval", 30) or 30)
         # 单位不是分钟时按秒数就近折算显示，保证回显不空白。
         unit = favcfg.get("unit", "min")
@@ -6073,6 +6171,10 @@ class Gallery(QWidget):
         self.set_pause = SettingsToggle(
             "智能暂停", "窗口最大化时暂停壁纸轮换", sp.get("enabled", False), c)
         self.set_pause.toggled.connect(self._on_smart_pause_toggle)
+        if IS_WIN:
+            self.set_autostart = SettingsToggle(
+                "开机启动", "登录后自动运行轻格壁纸", autostart.get("enabled", True), c)
+            self.set_autostart.toggled.connect(self._on_autostart_toggle)
         self.set_weather = SettingsToggle(
             "时钟天气", "桌面壁纸显示时间及天气", wx.get("enabled", True), c)
         self.set_weather.toggled.connect(self._on_weather_toggle)
@@ -6177,7 +6279,7 @@ class Gallery(QWidget):
                 (self.set_mode, "set_shuffle"),
                 (self.set_freq, "set_clock"),
                 (self.set_pause, "set_pause"),
-            ]),
+            ] + ([(self.set_autostart, "set_autostart")] if IS_WIN else [])),
             ("时钟天气", [
                 (self.set_weather, "set_weather"),
                 (self.set_icon_source, "set_showweather"),
@@ -6354,18 +6456,27 @@ class Gallery(QWidget):
         palette = dict(THEME_COLOR_PALETTE)
         color = prefs.get("theme_color", "system")
         color = THEME_COLOR_ALIAS.get(color, color)
-        if color == "system":
-            sysc = getattr(self, "_system_accent", "#308CC6") or "#308CC6"
-            accent = (sysc, sysc)
+        if IS_WIN:
+            # Windows 浅/深配色均用系统 Fluent 色板；「主题颜色 = 自动」读
+            # DWM 系统强调色，在深/浅色下同样生效；手选取对应深浅变体。
+            accent = (_win_system_accent(dark) if color == "system"
+                      else palette.get(color))
+            key = (dark, accent)
+            arg = accent
         else:
-            accent = palette.get(color)
-        # 深色下主题色无效：accent 传 None，apply_theme 会用 DARK 的中性灰白。
-        key = (dark, None if dark else accent)
+            if color == "system":
+                sysc = getattr(self, "_system_accent", "#308CC6") or "#308CC6"
+                accent = (sysc, sysc)
+            else:
+                accent = palette.get(color)
+            # Linux 深色下主题色无效：accent 传 None，apply_theme 用 DARK 的中性灰白。
+            key = (dark, None if dark else accent)
+            arg = None if dark else accent
         if getattr(self, "_theme_key", None) == key:
             return
         self._theme_key = key
         try:
-            self.apply_theme(dark, None if dark else accent)
+            self.apply_theme(dark, arg)
         except Exception:
             pass
 
@@ -6375,6 +6486,20 @@ class Gallery(QWidget):
         except Exception:
             pass
         self.toast("智能暂停已开启" if on else "智能暂停已关闭")
+
+    def _on_autostart_toggle(self, on):
+        """Windows 开机启动：写 HKCU\\...\\Run，失败时回弹开关并提示。"""
+        ok = False
+        try:
+            res = http_json("/autostart/set?enabled=%d" % (1 if on else 0)) or {}
+            ok = bool(res.get("ok", False))
+        except Exception:
+            pass
+        if not ok:
+            self.set_autostart.set_on(not on)
+            self.toast("开机启动设置失败")
+        else:
+            self.toast("开机启动已开启" if on else "开机启动已关闭")
 
     def _on_weather_toggle(self, on):
         try:
@@ -7828,6 +7953,65 @@ class Gallery(QWidget):
                 continue
         return False
 
+    def _win_cursor_on_own_window(self):
+        """Windows：鼠标所在点的顶层窗口是否属于画廊或其自绘弹层。
+
+        WA_TranslucentBackground 在 Windows 上是 WS_EX_LAYERED 分层窗口，
+        圆角外/透明区域点击会穿透到桌面；仅用 mapFromGlobal + rect 判断会把
+        穿透点击误当作「仍在画廊内」，从而不触发点外部关闭。
+        """
+        try:
+            class _POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            u32 = ctypes.windll.user32
+            pt = _POINT()
+            u32.GetCursorPos(ctypes.byref(pt))
+            child = int(u32.WindowFromPoint(pt))
+            if not child:
+                return False
+            root = int(u32.GetAncestor(child, 2) or child)  # GA_ROOT
+            own = {self.win_id}
+            popups = [getattr(w, "_popup", None) for w in self.findChildren(QWidget)]
+            popups.extend(w for w in QApplication.topLevelWidgets()
+                          if isinstance(w, CityListPopup))
+            popups.append(getattr(getattr(self, "set_city", None), "list", None))
+            for p in popups:
+                if p is None or not p.isVisible():
+                    continue
+                try:
+                    own.add(int(p.winId()))
+                except Exception:
+                    continue
+            return root in own or child in own
+        except Exception:
+            return True
+
+    def _win_poll_outside_click(self):
+        """Windows：检测「点击面板之外」，与 Linux 的点击外部关闭对齐。
+
+        失焦（Alt+Tab、通知、其他窗口激活）不等于点击外部，不能让画廊直接消失；
+        仅在真正按下鼠标且落点不在画廊/自绘弹层上时才标记待关闭。
+        GetAsyncKeyState 同时看按键沿与低位的「自上次调用以来按下过」，
+        避免 50ms 轮询漏掉快速点击。
+        """
+        try:
+            u32 = ctypes.windll.user32
+            u32.GetAsyncKeyState.restype = ctypes.c_short
+            downs = getattr(self, "_win_mouse_down", {})
+            pressed = False
+            for vk in (0x0001, 0x0002):  # VK_LBUTTON, VK_RBUTTON
+                st = int(u32.GetAsyncKeyState(vk)) & 0xFFFF
+                down = bool(st & 0x8000)
+                if (st & 0x0001) or (down and not downs.get(vk, False)):
+                    pressed = True
+                downs[vk] = down
+            self._win_mouse_down = downs
+            if pressed and not self._win_cursor_on_own_window():
+                self._win_outside_click_pending = True
+        except Exception:
+            pass
+
     def _is_active(self):
         # 鼠标停在画廊窗口内 = 用户正在操作：绝不判定为失焦。
         # activateWindow() 对 Qt.Tool 窗口不总生效，仅靠 activeWindow 会在
@@ -7835,19 +8019,30 @@ class Gallery(QWidget):
         try:
             pos = self.mapFromGlobal(QCursor.pos())
             if self.rect().adjusted(-6, -6, 6, 6).contains(pos):
-                return True
+                # Windows 分层窗口透明区域点击会穿透到桌面，须核实命中窗口
+                if not IS_WIN or self._win_cursor_on_own_window():
+                    return True
         except Exception:
             pass
         aw = QApplication.activeWindow()
         if self._own_popup_active(aw):
             return True
-        if aw is not None and _is_descendant(self, aw):
-            return True
         if IS_WIN:
+            # 实测：点桌面空白处后 GetForegroundWindow() 已是 Progman，但
+            # Qt.Tool 窗口的 QApplication.activeWindow() 仍滞留在画廊自身，
+            # 旧逻辑据此恒判「未失焦」，画廊偶尔不自动关闭。Windows 一律以
+            # Win32 前台窗口为准，并用 WindowFromPoint 复核鼠标是否落在
+            # 画廊/自绘弹层上（透明圆角点击穿透时前台窗口可能尚未切换）。
+            # 注意：前台窗口变化本身只作「点击面板外」的辅助判据，单纯失焦
+            # 由 _check_focus 的 _win_outside_click_pending 放行，不直接关闭。
             try:
-                return int(ctypes.windll.user32.GetForegroundWindow()) == self.win_id
+                if int(ctypes.windll.user32.GetForegroundWindow()) == self.win_id:
+                    return self._win_cursor_on_own_window()
+                return False
             except Exception:
                 return True
+        if aw is not None and _is_descendant(self, aw):
+            return True
         try:
             out = subprocess.check_output(["xdotool", "getactivewindow"], timeout=0.3)
             return int(out.decode().strip()) == self.win_id
@@ -7865,11 +8060,22 @@ class Gallery(QWidget):
         if not self.isVisible():
             self.focus_timer.stop()
             self._blur_since = 0.0
+            if IS_WIN:
+                self._win_outside_click_pending = False
             return
+        if IS_WIN:
+            self._win_poll_outside_click()
         now = time.monotonic()
         if now < self._focus_grace_until:
             return
         if self._is_active():
+            self._blur_since = 0.0
+            if IS_WIN:
+                self._win_outside_click_pending = False
+            return
+        if IS_WIN and not getattr(self, "_win_outside_click_pending", False):
+            # 与 Linux 对齐：仅在点击面板外时关闭；Alt+Tab / 通知等单纯失焦
+            # 会让 GetForegroundWindow() 改变，但不应把画廊收起。
             self._blur_since = 0.0
             return
         # 0.2.87：失焦确认从 150ms 收到 80ms，点外部关闭更跟手。
@@ -7883,6 +8089,8 @@ class Gallery(QWidget):
         self.hide()
         self.focus_timer.stop()
         self._blur_since = 0.0
+        if IS_WIN:
+            self._win_outside_click_pending = False
 
     def _defer_focus_hide(self, seconds):
         """把「失焦自动隐藏」推迟一段时间（托盘唤起 / 切风格等操作期间用）。
@@ -8094,6 +8302,28 @@ class Gallery(QWidget):
 
 def main():
     _install_exception_guard()
+    if IS_WIN:
+        # Qt5 默认 GDI 字体引擎在 WA_TranslucentBackground 分层窗口上只能做灰度
+        # 抗锯齿，12px 中文发虚；runtime/qt.conf 启用 FreeType 引擎后与 Linux 同源。
+        # 字号与配色全部沿用 Linux 上游（不再 +1px 或改黑补偿），仅保留字体族
+        # （Microsoft YaHei UI / Light）与全 hinting 改善 Windows 小字清晰度。
+
+        # 全画廊所有 QFont 统一走全 hinting：FreeType 引擎下默认 hinting 为
+        # 「系统设置」（偏 light），各处 QFont(family) 新建的字体都会丢掉
+        # app.setFont 的 PreferFullHinting。这里在设置字号时统一补齐，Linux 不受影响。
+        _orig_setPixelSize = QFont.setPixelSize
+        _orig_setPointSize = QFont.setPointSize
+
+        def _win_setPixelSize(self, px):
+            _orig_setPixelSize(self, px)
+            self.setHintingPreference(QFont.PreferFullHinting)
+
+        def _win_setPointSize(self, pt):
+            _orig_setPointSize(self, pt)
+            self.setHintingPreference(QFont.PreferFullHinting)
+
+        QFont.setPixelSize = _win_setPixelSize
+        QFont.setPointSize = _win_setPointSize
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     register_time_fonts()

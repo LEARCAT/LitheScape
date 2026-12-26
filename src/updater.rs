@@ -19,6 +19,16 @@ use std::process::Command;
 const GITEE_REPO: &str = "learcat/lithescape";
 const GITHUB_REPO: &str = "LEARCAT/lithescape";
 
+/// Windows 下统一用 CREATE_NO_WINDOW 启动外部命令，避免 curl/powershell 弹出大黑窗。
+#[cfg(windows)]
+fn silent_cmd(program: &str) -> Command {
+    crate::platform::win::silent_command(program)
+}
+#[cfg(not(windows))]
+fn silent_cmd(program: &str) -> Command {
+    Command::new(program)
+}
+
 fn gitee_latest() -> String {
     format!("https://gitee.com/api/v5/repos/{GITEE_REPO}/releases/latest")
 }
@@ -28,7 +38,7 @@ fn github_latest() -> String {
 
 /// 解析形如 "v0.1.2" / "0.1.2" 的版本号，返回可比较的三段数组。
 /// 无法解析时返回 None，比较逻辑保守判为"不更新"。
-fn parse_version(s: &str) -> Option<[u64; 3]> {
+pub(crate) fn parse_version(s: &str) -> Option<[u64; 3]> {
     let s = s.trim().trim_start_matches('v').trim_start_matches('V');
     let mut parts = s.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -52,7 +62,7 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 /// 用 curl 拉取 URL；失败返回 None（网络不可达是常态，不视为错误）。
 fn http_get(url: &str, timeout_secs: u64) -> Option<String> {
-    let out = Command::new("curl")
+    let out = silent_cmd("curl")
         .args([
             "-fsSL",
             "--connect-timeout",
@@ -105,7 +115,7 @@ fn json_deb_url_from(root: &Value) -> Option<String> {
 
 /// 从 Release JSON 里取安装包同名 .sha256 校验文件地址。
 /// 校验文件与安装包同名加 .sha256 后缀
-/// （如 lithescape_0.2.99_amd64.deb.sha256 / LitheScapeSetup-0.3.3.exe.sha256）。
+/// （如 lithescape_0.2.99_amd64.deb.sha256 / LitheScapeSetup-0.3.2.exe.sha256）。
 /// 只对精确匹配的 asset 下手，避免把源码包的 .sha256 当成本包校验。
 fn json_sha256_url_from(root: &Value, deb_name: Option<&str>) -> Option<String> {
     let assets = root.get("assets")?.as_array()?;
@@ -129,8 +139,8 @@ fn json_sha256_url_from(root: &Value, deb_name: Option<&str>) -> Option<String> 
     None
 }
 
-/// 从 Release JSON 文本取 .deb 下载地址（保留原签名供测试引用）。
-#[cfg(test)]
+/// 从 Release JSON 文本取 .deb 下载地址（仅 Linux 测试引用）。
+#[cfg(all(test, not(windows)))]
 fn json_deb_url(text: &str) -> Option<String> {
     let root: Value = serde_json::from_str(text).ok()?;
     json_deb_url_from(&root)
@@ -313,7 +323,7 @@ fn file_sha256(path: &std::path::Path) -> Option<String> {
             "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash",
             path.to_string_lossy().replace('\'', "''")
         );
-        let out = Command::new("powershell")
+        let out = silent_cmd("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .output()
             .ok()?;
@@ -338,7 +348,7 @@ fn cache_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let dir = crate::updater_win::updates_dir();
     #[cfg(not(windows))]
-    let dir = crate::config::home_dir().join(".cache/lithescape");
+    let dir = crate::platform::home_dir().join(".cache/lithescape");
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -382,7 +392,7 @@ fn download(release: &Release) -> Result<PathBuf, String> {
         if candidate.is_empty() {
             continue;
         }
-        let mut child = Command::new("curl")
+        let mut child = silent_cmd("curl")
             .args([
                 "-fL",
                 "--silent", "--show-error",
@@ -498,30 +508,20 @@ fn restore_binary(backup: &PathBuf) -> bool {
 fn install(path: &PathBuf) -> (InstallOutcome, String) {
     let deb = path.to_string_lossy();
 
-    if Command::new("sudo")
-        .args(["-n", "dpkg", "-i", &deb])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        return (
-            InstallOutcome::Installed,
-            "已更新到新版本，即将自动启动".to_string(),
-        );
-    }
-
-    if Command::new("pkexec")
-        .args(["dpkg", "-i", &deb])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        return (
-            InstallOutcome::Installed,
-            "已更新到新版本，即将自动启动".to_string(),
-        );
+    // sudo -n 静默尝试；pkexec 保留 stdio 以便图形化授权提示正常显示。
+    for (prog, pre, quiet) in [("sudo", vec!["-n"], true), ("pkexec", vec![], false)] {
+        let mut cmd = Command::new(prog);
+        cmd.args(pre).arg("dpkg").arg("-i").arg(&*deb);
+        if quiet {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            return (
+                InstallOutcome::Installed,
+                "已更新到新版本，即将自动启动".to_string(),
+            );
+        }
     }
 
     for opener in ["xdg-open", "deepin-deb-installer"] {
@@ -653,6 +653,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn json_deb_url_from_assets() {
         let text = r#"{"assets":[{"name":"source.zip","browser_download_url":"https://x/zip"},{"name":"lithescape_0.1.2_amd64.deb","browser_download_url":"https://x/lithescape_0.1.2_amd64.deb"}]}"#;
         assert_eq!(
@@ -662,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn gitee_deb_url_from_assets() {
         let text = r#"{"assets":[{"name":"lithescape_0.1.4_amd64.deb","browser_download_url":"https://gitee.com/learcat/lithescape/releases/download/v0.1.4/lithescape_0.1.4_amd64.deb"},{"name":"v0.1.4.zip","browser_download_url":"https://gitee.com/x.zip"}]}"#;
         assert_eq!(
@@ -698,6 +700,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn sha256_url_parsed_from_assets() {
         let text = r#"{"tag_name":"v0.3.0","assets":[{"name":"lithescape_0.3.0_amd64.deb","browser_download_url":"https://x/lithescape_0.3.0_amd64.deb"},{"name":"lithescape_0.3.0_amd64.deb.sha256","browser_download_url":"https://x/lithescape_0.3.0_amd64.deb.sha256"}]}"#;
         let r = parse_release(text).unwrap();
@@ -709,6 +712,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn sha256_url_not_confused_by_source_archive() {
         // 源码包也有 .sha256，但文件名不匹配本 deb 时不能误取。
         let text = r#"{"tag_name":"v0.3.0","assets":[{"name":"source.tar.gz.sha256","browser_download_url":"https://x/source.tar.gz.sha256"},{"name":"lithescape_0.3.0_amd64.deb","browser_download_url":"https://x/lithescape_0.3.0_amd64.deb"},{"name":"lithescape_0.3.0_amd64.deb.sha256","browser_download_url":"https://x/lithescape_0.3.0_amd64.deb.sha256"}]}"#;
@@ -836,10 +840,14 @@ mod live_check_tests {
     fn live_release_probe() {
         let r = check("0.0.0").expect("应能探测到线上 Release");
         assert!(!r.version.is_empty());
+        #[cfg(windows)]
+        let suffix = ".exe";
+        #[cfg(not(windows))]
+        let suffix = ".deb";
         assert!(r
             .deb_url
             .as_ref()
-            .map(|u| u.ends_with(".deb"))
+            .map(|u| u.ends_with(suffix))
             .unwrap_or(false));
         eprintln!("live version={} url={}", r.version, r.deb_url.unwrap_or_default());
     }
