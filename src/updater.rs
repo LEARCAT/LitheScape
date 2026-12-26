@@ -105,7 +105,7 @@ fn json_deb_url_from(root: &Value) -> Option<String> {
 
 /// 从 Release JSON 里取安装包同名 .sha256 校验文件地址。
 /// 校验文件与安装包同名加 .sha256 后缀
-/// （如 lithescape_0.2.99_amd64.deb.sha256 / LitheScapeSetup-0.3.2.exe.sha256）。
+/// （如 lithescape_0.2.99_amd64.deb.sha256 / LitheScapeSetup-0.3.3.exe.sha256）。
 /// 只对精确匹配的 asset 下手，避免把源码包的 .sha256 当成本包校验。
 fn json_sha256_url_from(root: &Value, deb_name: Option<&str>) -> Option<String> {
     let assets = root.get("assets")?.as_array()?;

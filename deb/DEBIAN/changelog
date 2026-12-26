@@ -1,3 +1,17 @@
+lithescape (0.3.3) unstable; urgency=medium
+
+  * 彻底解决岁序迁流「同字体大卡完整、小卡末位数字明显不同」：在右余量算法
+    （time_right_overflow_pad）已消除 label 矩形裁切的基础上，进一步定位到
+    FreeType 小字号网格拟合差异（Fugaz One「2」在 59px 右下斜脚被压平，
+    82px 完整斜收，非矩形裁切）。新增 _AlmanacTimeScaleFilter，小卡时间统一
+    以大卡基准字号光栅化后等比缩放到显示字号，保留 Fugaz One 等当前字体、
+    不改显示尺寸与布局，21 款字体 × 大小卡共 42 组合轮廓严格等比一致。
+  * 设置页「卡片大小」选项文案由「大图 / 小图」改为「大卡片 / 小卡片」。
+  * 代码优化：抽出大/小卡与光栅化基准共用的字号归一函数 _almanac_time_px，
+    过滤器缓存文字 advance 度量，避免每次绘制重复构造字体与度量。
+
+ -- 李军 <bodi@localhost>  Sat, 26 Dec 2026 12:55:00 +0800
+
 lithescape (0.3.2) unstable; urgency=medium
 
   * 修复岁序迁流时间数字「下方/右侧被切」：时间 label 挂 QGraphicsDropShadowEffect

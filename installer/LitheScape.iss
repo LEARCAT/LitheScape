@@ -7,7 +7,7 @@
 ;   · 由 build-windows.ps1 用 Cargo.toml 的 version 替换 #define AppVersion
 
 #define AppName "轻格壁纸 LitheScape"
-#define AppVersion "0.3.2"
+#define AppVersion "0.3.3"
 #define AppPublisher "LiteSoft"
 #define AppExeName "LitheScape.exe"
 

@@ -462,6 +462,111 @@ def time_ink_bias(font):
         return 0.0
 
 
+def time_right_overflow_pad(font):
+    """右对齐时间数字「字形右溢出 + 阴影」所需的最小右余量。
+
+    QGraphicsDropShadowEffect 会把绘制裁到 label 自身矩形；QLabel 右对齐
+    把文字 advance 右缘落在 contentsRect 右缘（label 右缘 - pad_right）。
+    斜体/装饰字体的字形轮廓会越过 advance 右缘（实测 Fugaz One 小卡
+    +11.7px、Black Ops One 小卡 +16.5px），pad_right 只留 14px 时末位
+    数字右缘被垂直平切，而大卡同字号下溢出为 0 故完整——这正是「同字体
+    大卡完整、小卡被切」的根因。
+
+    按当前字体/字号实测最大右溢出 + 阴影余量（blurRadius=4 + offset=1
+    + 抗锯齿与取整 5）自动计算，新字体与大小卡缩放都自动适用，无需逐款手调。
+    """
+    try:
+        fm = QFontMetricsF(font)
+        ov = 0.0
+        for txt in ("88:88", "02:02", "15:40", "23:59", "00:00"):
+            ov = max(ov, float(fm.boundingRect(txt).right()) - float(fm.width(txt)))
+        return int(math.ceil(ov)) + 10
+    except Exception:
+        return 0
+
+
+def _almanac_time_px(family, base_px, scale=100):
+    """按 88:88 归一各字体视觉宽度后的岁序迁流时间字号（大/小卡与光栅化基准共用）。"""
+    f = QFont(family)
+    f.setPixelSize(base_px)
+    f.setWeight(_qt_weight(700))
+    try:
+        w88 = QFontMetricsF(f).width("88:88")
+        ratio = (base_px * (230.0 / 80.0) / w88) if w88 > 1 else 1.0
+    except Exception:
+        ratio = 1.0
+    return max(16, int(round(base_px * scale / 100.0 * ratio)))
+
+
+class _AlmanacTimeScaleFilter(QObject):
+    """岁序迁流时间统一光栅化基准：以大卡字号光栅化再等比缩放到小卡。
+
+    大小卡时间本应严格等比（小卡 = 大卡 × MINI_SMALL_SCALE），但同一字体的
+    数字轮廓在 FreeType 不同像素字号下会被网格拟合得不同：Fugaz One 的「2」
+    在 54~64px 右下斜脚被压成近垂直（看起来像被切），大卡 82px 则完整斜收。
+    小卡直接以 59px 重新光栅化破坏了等比关系，造成「同字体大卡完整、小卡
+    末位数字明显不同」的观感差异——此时 pad 已足够、并非 label 矩形裁切。
+
+    该过滤器拦截 g_time 的绘制：enabled 时以大卡基准字号 base_px（当前字体、
+    字重）光栅化到离屏 pixmap，再用 SmoothTransformation 等比缩放到显示字号
+    绘制，使大小卡末位数字轮廓严格等比、观感一致。文字 advance 右缘按
+    label 右缘 - pad 对齐（三行右缘保持齐平），阴影由 label 自带的
+    QGraphicsDropShadowEffect 统一施加；新字体自动适用，不逐款手调、不换字体、
+    不改显示尺寸与布局。
+    """
+    _MARGIN = 20
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.enabled = False
+        self.base_px = 0
+        self._cache = None
+
+    def eventFilter(self, obj, ev):
+        if not self.enabled or ev.type() != QEvent.Type.Paint:
+            return False
+        txt = obj.text()
+        disp_px = obj.font().pixelSize()
+        if not txt or self.base_px <= disp_px + 1:
+            return False
+        try:
+            margin = self._MARGIN
+            fb = QFont(obj.font())
+            fb.setPixelSize(self.base_px)
+            key = (txt, disp_px, self.base_px, fb.family(), fb.weight())
+            if self._cache is None or self._cache[0] != key:
+                pm = self._render(fb, txt, disp_px, margin)
+                adv_in_pm = ((margin + float(QFontMetricsF(fb).width(txt))) *
+                             (disp_px / float(self.base_px)))
+                self._cache = (key, pm, adv_in_pm)
+            _, pm, adv_in_pm = self._cache
+            x = obj.width() - obj.contentsMargins().right() - adv_in_pm
+            y = (obj.height() - pm.height()) // 2
+            painter = QPainter(obj)
+            painter.drawPixmap(int(round(x)), y, pm)
+            painter.end()
+            return True
+        except Exception:
+            _write_exception("_AlmanacTimeScaleFilter.eventFilter")
+            return False
+
+    def _render(self, fb, txt, disp_px, margin):
+        fm = QFontMetricsF(fb)
+        tw = int(math.ceil(fm.width(txt))) + 2 * margin
+        th = int(math.ceil(fm.height())) + 2 * margin
+        pm = QPixmap(tw, th)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setFont(fb)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(QRectF(margin, 0, tw - margin, th),
+                   Qt.AlignLeft | Qt.AlignVCenter, txt)
+        p.end()
+        ratio = disp_px / float(self.base_px)
+        return pm.scaled(int(round(tw * ratio)), int(round(th * ratio)),
+                         Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
 def screen_margins(small):
     """墨迹到屏幕边缘统一 48px 时反推的窗口 margin（上/下/右）。
 
@@ -2384,6 +2489,11 @@ class WeatherOverlay(QWidget):
         self.g_time_holder = QWidget()
         self.g_time_holder.setAttribute(Qt.WA_TranslucentBackground, True)
         self.g_time.setParent(self)
+        # 大小卡末位数字统一光栅化基准（见 _AlmanacTimeScaleFilter）：
+        # 小卡以大卡字号光栅化再等比缩放，消除 FreeType 小字号网格拟合造成的
+        # 「同字体大卡完整、小卡像被切」观感差异；不换字体、不改显示尺寸与布局。
+        self.g_time_scale_filter = _AlmanacTimeScaleFilter(self)
+        self.g_time.installEventFilter(self.g_time_scale_filter)
         # 时间→日期行的独立呼吸间距（参考浮光掠影 13px 时间/日期间距），
         # 与「日期行↔天气行」的紧凑间距分开控制，互不影响。
         self.g_time_spacer = QWidget()
@@ -2893,18 +3003,14 @@ class WeatherOverlay(QWidget):
         cfg = self.cfg or {}
         key = cfg.get("time_font", "") or "default"
         meta = time_font_meta(key)
-        f = QFont(meta.family)
-        f.setPixelSize(base_px)
-        f.setWeight(_qt_weight(700))
         try:
-            w88 = QFontMetricsF(f).width("88:88")
-            target = base_px * (230.0 / 80.0)
-            ratio = target / w88 if w88 > 1 else 1.0
-            final = max(16, int(round(base_px * scale / 100.0 * ratio)))
+            final = _almanac_time_px(meta.family, base_px, scale)
         except Exception:
             _write_exception("_almanac_time_font: %s" % key)
             final = max(16, int(round(base_px * scale / 100.0)))
+        f = QFont(meta.family)
         f.setPixelSize(final)
+        f.setWeight(_qt_weight(700))
         label.setFont(f)
         self._white(label, final, 700, pad_right=pad_right)
         return f
@@ -2949,13 +3055,13 @@ class WeatherOverlay(QWidget):
             return max(1, int(round(v * k)))
 
         # 右对齐三行统一预留描边余量：_white 挂的 QGraphicsDropShadowEffect
-        # 会把绘制裁到 label 自身矩形，文字贴右缘时末位数字右侧会被平切。
-        # QLabel 右对齐时墨迹右缘精确落在「label 右缘 - pad」（Qt 已按墨迹
-        # 对齐，与字体 boundingRect 溢出无关），故三行共用同一个 pad 即严格
-        # 齐平；pad 只需覆盖阴影 blurRadius(4) + 实机 CJK 字体偏宽余量。
-        # 不扣 stack 边距、不整体移动卡片，统一算法对新字体自动适用。
-        pad = max(px(6), 14)
-        self._almanac_right_pad = pad
+        # 会把绘制裁到 label 自身矩形；QLabel 右对齐把文字 advance 右缘落在
+        # contentsRect 右缘（label 右缘 - pad），而斜体/装饰字形的轮廓会越过
+        # advance 右缘（如 Fugaz One 小卡 +11.7px），pad 不足时末位数字被平切。
+        # 先按当前字号定时间字体，再用 time_right_overflow_pad 实测字形右溢出
+        # + 阴影余量定 pad，三行共用一个 pad 故严格齐平；不逐款手调、不整体
+        # 移动卡片，新字体与大小卡缩放自动适用。
+        base_pad = max(px(6), 14)
         m = (px(11), px(10), px(13), px(10))
         self.stack.setContentsMargins(*m)
         # 时间字号按 88:88 归一（各字体视觉宽度一致），用户倍率叠加其上；
@@ -2963,10 +3069,24 @@ class WeatherOverlay(QWidget):
         base_time_px = px(80)
         key = cfg.get("time_font", "") or "default"
         scale, offset = _time_style(cfg, key)
-        f_time = self._almanac_time_font(self.g_time, base_time_px, scale, pad_right=pad)
+        f_time = self._almanac_time_font(self.g_time, base_time_px, scale,
+                                         pad_right=base_pad)
+        pad = max(base_pad, time_right_overflow_pad(f_time))
+        self._almanac_right_pad = pad
+        if pad != base_pad:
+            self.g_time.setContentsMargins(0, 0, pad, 0)
         time_px = f_time.pixelSize()
         self._g_time_px = time_px
         self._time_offset = offset
+        # 大小卡统一光栅化基准：以「大卡字号」(k=1.0 时的归一字号) 光栅化后
+        # 等比缩放到 time_px，使小卡末位数字轮廓与大卡严格等比、不再像被切。
+        # 大卡自身 time_px == big_px，过滤器自动跳过（走原生 QLabel 绘制）。
+        if small:
+            big_time_px = _almanac_time_px(time_font_meta(key).family, 80, scale)
+            self.g_time_scale_filter.base_px = max(big_time_px, time_px + 1)
+            self.g_time_scale_filter.enabled = True
+        else:
+            self.g_time_scale_filter.enabled = False
         date_px = px(19)
         wx_px = px(19)
         icon_sz = px(22)
@@ -4141,7 +4261,7 @@ class CheckIcon(QWidget):
 
 # 0.2.99「关于」板块：版本号单一来源为 Cargo.toml；这里是 HTTP 不可用时的兜底，
 # gallery.rs 有断言锁定该常量与 Cargo.toml 版本一致，避免升版本漏改。
-APP_VERSION = "0.3.2"
+APP_VERSION = "0.3.3"
 
 
 class SettingsAbout(QWidget):
@@ -5985,7 +6105,7 @@ class Gallery(QWidget):
             "卡片风格", "不同设计风格", style_opts, cur_style, c)
         self.set_style.changed.connect(self._on_style_change)
         self.set_size = SettingsSegment(
-            "卡片大小", "大图或小图", [("big", "大图"), ("small", "小图")],
+            "卡片大小", "大卡片或小卡片", [("big", "大卡片"), ("small", "小卡片")],
             wx.get("size", "big"), c)
         self.set_size.changed.connect(self._on_size_change)
         self.set_pos = SettingsSegment(

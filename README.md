@@ -2,7 +2,7 @@
 
 一个为 **deepin V25 / Windows** 编写的桌面壁纸与天气应用。主程序为 Rust 单二进制，业务代码跨平台共享，系统层通过 `src/platform.rs` 抽象隔离；壁纸画廊为 **PyQt5 原生窗口**，托盘常驻，支持必应每日壁纸、收藏壁纸轮播与桌面天气浮层。Linux 端用 zbus 直连 SNI（不依赖 GTK / AppIndicator），Windows 端用 Win32 托盘与 WorkerW 桌面层级。
 
-- 当前版本：**0.3.2**
+- 当前版本：**0.3.3**
 - 适用环境：deepin V25、amd64（deb 二进制依赖 GLIBC 2.34 及以上）；Windows 10/11 x64（Inno Setup 用户级安装包，无需管理员权限）
 - 许可证：[GPL-3.0-or-later](LICENSE)
 
@@ -80,12 +80,12 @@ sudo apt install python3 python3-pyqt5 xdotool
 
 ## 安装
 
-图形方式：双击 `lithescape_0.3.2_amd64.deb`，用系统安装器安装。
+图形方式：双击 `lithescape_0.3.3_amd64.deb`，用系统安装器安装。
 
 命令行方式：
 
 ```bash
-sudo dpkg -i lithescape_0.3.2_amd64.deb
+sudo dpkg -i lithescape_0.3.3_amd64.deb
 sudo apt install -f        # 如提示缺依赖，自动补齐
 ```
 

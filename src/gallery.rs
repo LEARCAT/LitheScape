@@ -1901,6 +1901,8 @@ mod tests {
         assert!(!qt.contains("\"temp\": \""));
         assert!(qt.contains("\"卡片风格\""));
         assert!(qt.contains("\"卡片大小\""));
+        assert!(qt.contains("\"卡片大小\", \"大卡片或小卡片\", [(\"big\", \"大卡片\"), (\"small\", \"小卡片\")]"),
+                "卡片大小选项须显示「大卡片/小卡片」而非「大图/小图」");
         assert!(qt.contains("\"时钟天气\""));
         assert!(qt.contains("def _on_style_change(self, val):"));
         assert!(qt.contains("def _stage_style(self, met):"));
@@ -2893,11 +2895,11 @@ mod tests {
         assert!(qt.contains("def _white(w, size, weight=400, pad_top=0, pad_bottom=0, pad_right=0):") &&
                 qt.contains("w.setContentsMargins(0, 0, pad_right, 0)") &&
                 !qt.contains("padding-right:%dpx;") &&
-                qt.contains("pad = max(px(6), 14)") &&
+                qt.contains("base_pad = max(px(6), 14)") &&
                 qt.contains("m = (px(11), px(10), px(13), px(10))") &&
                 qt.contains("x = scr.right() - w - m_right") &&
                 qt.contains("self._almanac_right_pad = pad") &&
-                qt.contains("f_time = self._almanac_time_font(self.g_time, base_time_px, scale, pad_right=pad)") &&
+                qt.contains("f_time = self._almanac_time_font(self.g_time, base_time_px, scale,\n                                         pad_right=base_pad)") &&
                 qt.contains("self._white(self.g_date, date_px, pad_right=pad)") &&
                 qt.contains("self._white(self.g_wx, wx_px, 500, pad_right=pad)") &&
                 qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(\n            self.g_date.font(), _ALMANAC_DATE_W_TPL) + pad)") &&
@@ -2905,6 +2907,32 @@ mod tests {
                 qt.contains("fm_t.width(self.g_time.text()) + pad)))) + pad") &&
                 qt.contains("right = cw - getattr(self, \"_almanac_right_pad\", 0)"),
                 "岁序迁流右对齐三行须用 setContentsMargins 预留描边余量防末位数字被裁、且不得用 QSS padding-right 裁字，可见右缘与预警左缘同步补偿");
+        // 0.3.2「同字体大卡完整、小卡末位数字明显不同」根因：Fugaz One 等斜体
+        // 字形的轮廓越过 advance 右缘（小卡 +11.7px、Black Ops One +16.5px），
+        // 而 QGraphicsDropShadowEffect 裁到 label 矩形，固定 pad=14 只够覆盖
+        // 阴影、不够覆盖字形右溢出 → 小卡末位数字被垂直平切（大卡同字体溢出为 0
+        // 故完整）。统一按当前字体/字号实测 boundingRect 右溢出 + 阴影余量算 pad，
+        // 三行共用同一 pad 保持齐平；新增字体/大小卡缩放自动生效，不逐款手调。
+        assert!(qt.contains("def time_right_overflow_pad(font):") &&
+                qt.contains("float(fm.boundingRect(txt).right()) - float(fm.width(txt))") &&
+                qt.contains("pad = max(base_pad, time_right_overflow_pad(f_time))") &&
+                qt.contains("self.g_time.setContentsMargins(0, 0, pad, 0)"),
+                "岁序迁流右余量须按字形右溢出 + 阴影统一算法计算并三行共用，避免小卡末位数字被平切");
+        // 0.3.2「同字体大卡完整、小卡末位数字明显不同」的最终根因：pad 已足够后，
+        // 小卡 59px 直接由 FreeType 光栅化与大卡 82px 网格拟合轮廓不同（「2」右下
+        // 斜脚被压平），非矩形裁切。统一以大卡基准字号光栅化后等比缩放到显示字号，
+        // 保留 Fugaz One 等当前字体、不改显示尺寸与布局、新字体自动适用。
+        assert!(qt.contains("def _almanac_time_px(family, base_px, scale=100):") &&
+                qt.contains("class _AlmanacTimeScaleFilter(QObject):") &&
+                qt.contains("ev.type() != QEvent.Type.Paint") &&
+                qt.contains("Qt.SmoothTransformation") &&
+                qt.contains("self.g_time_scale_filter = _AlmanacTimeScaleFilter(self)") &&
+                qt.contains("self.g_time.installEventFilter(self.g_time_scale_filter)") &&
+                qt.contains("big_time_px = _almanac_time_px(time_font_meta(key).family, 80, scale)") &&
+                qt.contains("self.g_time_scale_filter.base_px = max(big_time_px, time_px + 1)") &&
+                qt.contains("self.g_time_scale_filter.enabled = True") &&
+                qt.contains("self.g_time_scale_filter.enabled = False"),
+                "岁序迁流小卡时间须统一以大卡基准字号光栅化后等比缩放（_AlmanacTimeScaleFilter），保留当前字体、不改显示尺寸与布局");
         // 预警 + 七日天气：预警胶囊/详情/七日天气左缘对齐上方天气行可见左缘
         assert!(qt.contains("def _almanac_weather_left_indent(self):") &&
                 qt.contains("if self._style_key() == \"almanac\":\n            return self._almanac_weather_left_indent()") &&
