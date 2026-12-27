@@ -318,7 +318,16 @@ pub fn current_background_uris() -> Vec<String> {
         .collect()
 }
 
-/// 设置壁纸，DBus 优先，gsettings 保底。返回是否成功
+/// 原子化设置壁纸：一次 DBus 触发桌面重绘 + 紧跟纯文件原子替换恢复表。
+///
+/// 根因：DDE 的 Set*Background* 系列 DBus 调用会把 QDBusError 文本写进恢复表
+/// ~/.config/dde-appearance/config.json 的 wpIndex，dconfig 只要发现一条非法
+/// 显示器名就判整份配置非法，重启后 dde-shell 直接渲染系统默认壁纸且不再重绘。
+/// 因此每次换壁纸只发**一次** DBus（SetCurrentWorkspaceBackground，用于让桌面
+/// 真正重绘），随后立刻纯文件清理并把所有恢复表条目统一成目标壁纸，绝不发
+/// SetWorkspaceBackgroundForMonitor 的 N 次循环，也不读回重试追加 DBus——
+/// 把写脏窗口压到最低，且在函数返回时恢复表必定是 0 脏的一致状态。
+/// gsettings 保底与校验补写只落配置、不触发 DDE 重绘，不会写脏。
 #[cfg(not(windows))]
 pub fn set_wallpaper(path: &Path) -> bool {
     let uri = format!("file://{}", path.display());
@@ -358,46 +367,20 @@ pub fn set_wallpaper(path: &Path) -> bool {
         ]);
     }
 
-    // DDE 刚启动时 DBus 可能短暂 NoReply：gsettings 写成功不代表桌面已重绘。
-    // 读回当前壁纸，仍是空值/系统默认就等一下再设一次；DDE 把 file:// 转成
-    // /var/cache/wallpapers/custom-wallpapers/... 缓存路径属正常，不算失败。
-    for attempt in 0..2 {
-        let cur = cmd(&appearance_dbus(
-            "org.deepin.dde.Appearance1.GetCurrentWorkspaceBackground",
-            &[],
-            true,
-        ))
-        .unwrap_or_default();
-        let stale = cur.is_empty() || is_system_default_wallpaper(&cur);
-        if !stale {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
-        let _ = cmd(&appearance_dbus(
-            "org.deepin.dde.Appearance1.SetCurrentWorkspaceBackground",
-            &[&format!("string:{uri}")],
-            false,
-        ));
-    }
-
+    // 紧跟 DBus 之后原子替换恢复表，覆盖 DDE 刚写入的脏条目与其余工作区/显示器，
+    // 让「设壁纸」与「恢复表一致」在本次调用内闭环完成。
     if ok {
         sync_dde_restore_wallpaper(&uri);
     }
     ok
 }
 
-/// 让 DDE 开机恢复的壁纸与当前壁纸一致。
+/// 纯文件清理 DDE 恢复表：不发任何 DBus，剔除非法显示器名并把所有条目
+/// （含 onlyIndex 兜底项）的 uri 统一成当前壁纸、custom 置 true 后原子写回。
 ///
-/// 根因：DDE 在 ~/.config/dde-appearance/config.json 里按「工作区+显示器」分别
-/// 记录壁纸，而 SetCurrentWorkspaceBackground 只更新当前工作区那一条。开机时
-/// DDE 可能从别的工作区恢复，显示残留的 deepin 默认壁纸，直到本软件启动 1 秒后
-/// 重设当前工作区才变回来。这里做两件事：
-///   1) 把恢复表里已记录的每个「工作区+显示器」组合通过 DBus 设成当前壁纸，
-///      让 DDE 内存状态同步（它自身也会重写 config.json）；
-///   2) 重新读入表，剔除 DBus 超时写进 wpIndex 的脏显示器名条目（会让 dconfig
-///      判定整个配置非法），再把所有剩余条目（含 onlyIndex 兜底项）的 uri 统一
-///      成当前壁纸后原子写回——这样无论 DDE 开机按哪一条恢复，拿到的都是上次
-///      关机前那张。
+/// DDE 开机可能从别的工作区恢复，且 DBus 枚举显示器超时会把 QDBusError 文本
+/// 写进 wpIndex。这里只做文件层原子替换：既不让 dconfig 判非法，也保证无论
+/// DDE 按哪一条恢复，拿到的都是上次关机前那张；同时避免再触发 DDE 写脏。
 #[cfg(not(windows))]
 pub fn sync_dde_restore_wallpaper(uri: &str) {
     let path = restore_table_path();
@@ -405,46 +388,7 @@ pub fn sync_dde_restore_wallpaper(uri: &str) {
         Ok(s) => s,
         Err(_) => return, // 非 deepin / 恢复表尚未生成，跳过
     };
-
-    // 1) 从恢复表提取已记录的 (工作区, 显示器) 组合，逐个通过 DBus 同步。
-    let mut combos: Vec<(i32, String)> = Vec::new();
-    if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) {
-        if let Some(groups) = root.as_array() {
-            for g in groups {
-                if let Some(infos) = g.get("wallpaperInfo").and_then(|v| v.as_array()) {
-                    for info in infos {
-                        let Some(wp) = info.get("wpIndex").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let Some((idx_s, mon)) = wp.split_once('+') else { continue };
-                        if !valid_monitor_name(mon) {
-                            continue;
-                        }
-                        if let Ok(idx) = idx_s.parse::<i32>() {
-                            if !combos.iter().any(|(i, m)| *i == idx && m == mon) {
-                                combos.push((idx, mon.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (idx, mon) in &combos {
-        let _ = cmd(&appearance_dbus(
-            "org.deepin.dde.Appearance1.SetWorkspaceBackgroundForMonitor",
-            &[
-                &format!("int32:{idx}"),
-                &format!("string:{mon}"),
-                &format!("string:{uri}"),
-            ],
-            false,
-        ));
-    }
-
-    // 2) DBus 调用会让 DDE 重写 config.json；读入后清理脏条目并统一 uri。
-    let raw2 = fs::read_to_string(&path).unwrap_or(raw);
-    if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw2) {
+    if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) {
         clean_restore_root(&mut root, uri);
         write_restore_root(&path, &root);
     }
@@ -549,49 +493,30 @@ fn restore_table_is_dirty() -> bool {
     false
 }
 
-/// 开机壁纸兜底守护：DDE 自身在开机阶段 DBus 超时，会把 QDBusError 文本当
-/// 显示器名写进恢复表 wpIndex，时点可能**晚于**本软件启动换壁纸（实测
-/// 03:01:35 > 03:01:28）。dconfig 判整个 config.json 非法后，dde-shell 直接
-/// 渲染系统默认壁纸且不再重绘，即使 DDE 内存里的壁纸已正确，桌面也一直停在
-/// 系统壁纸，直到用户手动换一次。
+/// 开机壁纸兜底守护（纯文件，零 DBus）：DDE 自身在开机阶段 DBus 超时，会把
+/// QDBusError 文本当显示器名写进恢复表 wpIndex，时点可能**晚于**本软件启动换
+/// 壁纸（实测 03:01:35 > 03:01:28）。dconfig 判整个 config.json 非法后，
+/// dde-shell 直接渲染系统默认壁纸。
 ///
-/// 这里在 DDE 启动稳定后分几轮复查：清理脏恢复表（纯文件，不触发新的 DBus
-/// 超时），并在桌面仍是系统默认时主动补设一次壁纸触发 dde-shell 重绘。
-/// 仅在开机调用一次，不拖慢日常手动换壁纸。
+/// 这里在 DDE 启动稳定后分几轮延迟复查，仅做纯文件清理恢复表（复用
+/// sync_dde_restore_wallpaper，不发任何 DBus），把晚到的脏条目原子抹平，
+/// 同时不制造新的 DBus 超时写脏。仅在开机调用一次，不拖慢日常手动换壁纸。
 #[cfg(not(windows))]
 pub fn spawn_boot_restore_guard() {
     std::thread::spawn(move || {
-        for wait in [3u64, 7, 12] {
+        for wait in [3u64, 8, 15] {
             std::thread::sleep(Duration::from_secs(wait));
             let target = current_background_uris()
                 .into_iter()
-                .next()
+                .find(|u| !is_system_default_wallpaper(u))
                 .or_else(|| last_known_wallpaper().map(|p| format!("file://{}", p.display())));
             let Some(uri) = target else { continue };
-            let cur = cmd(&appearance_dbus(
-                "org.deepin.dde.Appearance1.GetCurrentWorkspaceBackground",
-                &[],
-                true,
-            ))
-            .unwrap_or_default();
-            let stale = cur.is_empty() || is_system_default_wallpaper(&cur);
             let dirty = restore_table_is_dirty();
-            if !stale && !dirty {
-                break;
+            // 纯文件兜底：绝不发 DBus，避免开机阶段再次触发 DDE 写脏
+            sync_dde_restore_wallpaper(&uri);
+            if dirty {
+                eprintln!("[info] 开机壁纸兜底：已纯文件清理恢复表脏条目 -> {uri}");
             }
-            // 补设一次让 DDE 重绘桌面并刷新 config.json，随后再清一遍文件确保无脏条目
-            let _ = cmd(&appearance_dbus(
-                "org.deepin.dde.Appearance1.SetCurrentWorkspaceBackground",
-                &[&format!("string:{uri}")],
-                false,
-            ));
-            if let Ok(raw) = fs::read_to_string(restore_table_path()) {
-                if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    clean_restore_root(&mut root, &uri);
-                    write_restore_root(&restore_table_path(), &root);
-                }
-            }
-            eprintln!("[info] 开机壁纸兜底：已清理恢复表并补设壁纸 {uri}");
         }
     });
 }
@@ -1076,55 +1001,63 @@ mod tests {
     }
 
     #[test]
-    fn dde_restore_table_all_entries_aligned() {
-        // 回归：DDE 开机按 config.json 的「工作区+显示器」分别恢复壁纸，
-        // SetCurrentWorkspaceBackground 只更新当前工作区那一条；DBus 超时写进
-        // wpIndex 的脏显示器名还会让 dconfig 判定整个配置非法，桌面直接回退系统
-        // 默认图。同步函数必须剔除脏条目，并把剩余组（含 onlyIndex 兜底）的 uri
-        // 全部改成当前壁纸。
+    fn atomic_wallpaper_set_and_pure_file_restore() {
+        // 方案「原子化设壁纸 + 开机纯文件兜底」防回归：
+        // 每次换壁纸只发一次 SetCurrentWorkspaceBackground DBus 触发重绘，
+        // 紧跟纯文件原子替换恢复表，绝不再发 N 次 SetWorkspaceBackgroundForMonitor
+        // 或读回重试——DDE 每次 DBus 都可能把 QDBusError 文本写进 wpIndex，
+        // 让 dconfig 判整份 config.json 非法、重启回退系统默认壁纸。
         let src = include_str!("bing.rs");
-        let start = src.find("pub fn sync_dde_restore_wallpaper").unwrap();
-        let sync = &src[start..];
-        assert!(sync.contains("let uri_value = serde_json::Value::String(uri.to_string())") &&
-                sync.contains("obj.insert(uri_key.clone(), uri_value.clone())"),
-                "须把恢复表每条记录的 uri 改成当前壁纸（键值提到循环外复用，避免重复分配）");
-        assert!(sync.contains("infos.retain(|info|") && sync.contains("valid_monitor_name(mon)"),
-                "须剔除 DBus 超时写进 wpIndex 的脏显示器名，避免 dconfig 判非法");
-        assert!(sync.contains("g.get_mut(\"wallpaperInfo\")"),
-                "须覆盖 index+monitorName 与 onlyIndex 两组 wallpaperInfo");
-        assert!(sync.contains("fs::rename(&tmp, path)"),
-                "须原子写回，避免 DDE 读到半截文件");
-        // 所有设壁纸入口都须调用同步
-        let setter = &src[src.find("pub fn set_wallpaper(").unwrap()..start];
+        let setter = &src[src.find("pub fn set_wallpaper(").unwrap()
+            ..src.find("/// 纯文件清理 DDE 恢复表").unwrap()];
+        let sync = &src[src.find("pub fn sync_dde_restore_wallpaper(").unwrap()
+            ..src.find("/// 纯文件层清理恢复表").unwrap()];
+        let clean = &src[src.find("fn clean_restore_root(").unwrap()
+            ..src.find("fn restore_table_path()").unwrap()];
+        let guard = &src[src.find("pub fn spawn_boot_restore_guard").unwrap()
+            ..src.find("/// 推出「上次成功设置的壁纸」").unwrap()];
+
+        // 1) set_wallpaper 恰好一次 DBus，且成功后紧跟纯文件同步
+        assert_eq!(setter.matches("appearance_dbus(").count(), 1,
+                "set_wallpaper 只能发一次 DBus，避免 DDE 反复写脏恢复表");
+        assert!(setter.contains("SetCurrentWorkspaceBackground"),
+                "唯一一次 DBus 须用于触发桌面重绘");
+        assert!(!setter.contains("SetWorkspaceBackgroundForMonitor") &&
+                !setter.contains("GetCurrentWorkspaceBackground"),
+                "set_wallpaper 不得再发循环设置或读回重试 DBus");
         assert!(setter.contains("if ok {\n        sync_dde_restore_wallpaper(&uri);\n    }"),
-                "set_wallpaper 成功后须同步 DDE 恢复表");
-        assert!(setter.contains("GetCurrentWorkspaceBackground") &&
-                setter.contains("is_system_default_wallpaper(&cur)"),
-                "set_wallpaper 须读回 DDE 状态，空/系统默认时重试，防开机不重绘");
+                "set_wallpaper 成功后须紧跟纯文件同步恢复表");
+
+        // 2) sync_dde_restore_wallpaper 退化为纯文件清理，零 DBus
+        assert!(!sync.contains("appearance_dbus(") && !sync.contains("cmd("),
+                "sync_dde_restore_wallpaper 不得发任何 DBus 或外部命令");
+        assert!(sync.contains("clean_restore_root(&mut root, uri)") &&
+                sync.contains("write_restore_root(&path, &root)"),
+                "同步须纯文件清理并原子写回");
+
+        // 3) 清理逻辑覆盖两组 wallpaperInfo、剔除脏显示器名、统一 uri 与 custom、原子写回
+        assert!(clean.contains("let uri_value = serde_json::Value::String(uri.to_string())") &&
+                clean.contains("obj.insert(uri_key.clone(), uri_value.clone())"),
+                "须把恢复表每条记录的 uri 改成当前壁纸（键值提到循环外复用，避免重复分配）");
+        assert!(clean.contains("infos.retain(|info|") && clean.contains("valid_monitor_name(mon)"),
+                "须剔除 DBus 超时写进 wpIndex 的脏显示器名，避免 dconfig 判非法");
+        assert!(clean.contains("g.get_mut(\"wallpaperInfo\")"),
+                "须覆盖 index+monitorName 与 onlyIndex 两组 wallpaperInfo");
+        assert!(clean.contains("fs::rename(&tmp, path)"),
+                "须原子写回，避免 DDE 读到半截文件");
         assert!(src.contains("fn is_system_default_wallpaper(uri: &str) -> bool") &&
                 src.contains("uri.contains(\"/usr/share/wallpapers/\")") &&
                 src.contains("uri.contains(\"/usr/share/backgrounds/\")") &&
                 src.contains("uri.contains(\"default_background\")"),
                 "系统默认壁纸判定须统一覆盖三类路径，避免三处口径漂移");
-    }
 
-    #[test]
-    fn boot_restore_guard_handles_late_dde_dirty_write() {
-        // 回归：DDE 开机 DBus 超时写脏恢复表的时点晚于本软件启动换壁纸
-        // （2026-12-23 03:01:35 > 03:01:28），dconfig 判 config.json 非法后
-        // dde-shell 渲染系统默认壁纸且不再重绘。需要开机后延时复查：
-        // 1) 检测脏表（非法显示器名 / 系统壁纸 uri）与 DDE 当前壁纸是否系统默认；
-        // 2) 补设壁纸触发重绘 + 纯文件清理恢复表（不触发新 DBus 超时）；
-        // 3) 必须在 main.rs 启动流程里挂上守护，且不影响日常换壁纸速度。
-        let src = include_str!("bing.rs");
-        let guard = &src[src.find("pub fn spawn_boot_restore_guard").unwrap()..];
+        // 4) 开机兜底仅做延迟纯文件清理，零 DBus
+        assert!(!guard.contains("appearance_dbus(") && !guard.contains("cmd("),
+                "开机兜底不得发任何 DBus，避免开机阶段再次触发写脏");
         assert!(guard.contains("restore_table_is_dirty()") &&
-                guard.contains("default_background"),
-                "守护须能识别脏恢复表与系统默认壁纸");
-        assert!(guard.contains("SetCurrentWorkspaceBackground") &&
-                guard.contains("clean_restore_root"),
-                "守护须补设壁纸触发重绘，并纯文件清理恢复表（不触发新 DBus 超时）");
-        assert!(guard.contains("for wait in [3u64, 7, 12]"),
+                guard.contains("sync_dde_restore_wallpaper(&uri)"),
+                "开机兜底须复查脏表并纯文件清理恢复表");
+        assert!(guard.contains("for wait in [3u64, 8, 15]"),
                 "守护须分多轮延时复查，覆盖 DDE 慢启动的写脏窗口");
         assert!(src.contains("fn restore_table_is_dirty()") &&
                 src.contains("!valid_monitor_name(mon)"),
@@ -1135,6 +1068,9 @@ mod tests {
         let startup = main_src.find("tray::spawn_startup_apply").unwrap();
         assert!(wire > startup,
                 "开机兜底守护须在启动换壁纸之后挂上，覆盖其后的 DDE 写脏");
+        let cal = main_src.find("platform::calibrate_restore_on_boot()").unwrap();
+        assert!(cal < startup,
+                "开机纯文件校准须在启动换壁纸之前执行，先清脏记录");
     }
 
     #[test]
@@ -1163,4 +1099,5 @@ mod tests {
         assert!(fav_apply.contains("apply_from_preview(&item.meta, &item.image_url, index, \"fav\")"),
                 "收藏轮播切换须以 fav 来源应用壁纸");
     }
+
 }

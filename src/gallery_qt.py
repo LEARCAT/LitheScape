@@ -2118,7 +2118,10 @@ class WeatherDayRow(QWidget):
         # 间距按字号缩放，两种风格、大小卡观感一致。
         font_px = wx_row_font_px(small)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(DAY_ROW_GUTTER, 0, DAY_ROW_GUTTER, 0)
+        # 左右边距收 0：七日天气行与预警详情共用同一条左右缘（左缩进由
+        # week_lay.left 统一给出，右缘与 alert_box 右边距一致），不再各自
+        # 内缩 DAY_ROW_GUTTER 造成与上方文字/详情差几像素。
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(3 if small else 4)
         lab = QLabel(label)
         lab.setFixedWidth(36 if small else 40)
@@ -2224,6 +2227,66 @@ class AlertPill(QLabel):
         p.drawText(self.rect(), Qt.AlignCenter, self.text())
 
 
+class AlertDetailLabel(QLabel):
+    """预警详情正文：两端对齐逐字换行，每行左右缘严格齐平。
+
+    QLabel.setWordWrap(True) 是左对齐离散换行：Windows 字体度量下长行右缘
+    相对上方文字「不是短了就是超出了」（用户 2026-12-27 21:00 反馈）。
+    按字宽显式切行、把行尾不足一个字宽的余量均分到字间隙（通常 <1px/字），
+    除末行外每行左右缘都精确落在同一条线上，与上方文字和七日天气齐平；
+    末行自然左对齐（与 Linux 参考图一致）。仍复用 _white 的描边阴影。
+    """
+
+    TEXT_COLOR = "#ffffff"
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWordWrap(False)
+
+    def layout_lines(self, width):
+        """按可用宽度切行，返回 ([(chars, extra)], QFontMetricsF)。"""
+        fm = QFontMetricsF(self.font())
+        w = max(1.0, float(width))
+        lines = []
+        cur = []
+        cur_w = 0.0
+        for ch in self.text():
+            cw = float(fm.width(ch))
+            if cur and cur_w + cw > w:
+                lines.append((cur, max(0.0, w - cur_w)))
+                cur = []
+                cur_w = 0.0
+            cur.append(ch)
+            cur_w += cw
+        if cur:
+            lines.append((cur, 0.0))
+        return lines, fm
+
+    def paintEvent(self, event):
+        cm = self.contentsMargins()
+        lines, fm = self.layout_lines(self.width() - cm.left() - cm.right())
+        if not lines:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QColor(self.TEXT_COLOR))
+        p.setFont(self.font())
+        y = float(cm.top()) + float(fm.ascent())
+        lead = float(fm.height())
+        last = len(lines) - 1
+        for idx, (chars, extra) in enumerate(lines):
+            # 每行字符宽度只量一次，绘制时直接复用，避免逐字重复查询字体度量。
+            widths = [float(fm.width(ch)) for ch in chars]
+            gaps = max(1, len(chars) - 1)
+            spacing = (extra / gaps) if (idx < last and len(chars) > 1) else 0.0
+            x = float(cm.left())
+            for ch, cw in zip(chars, widths):
+                p.drawText(QPointF(x, y), ch)
+                x += cw + spacing
+            y += lead
+
+
 class WeatherOverlay(QWidget):
     """桌面时间天气透明浮层：固定左上角、只在桌面层、不可拖动。"""
     # 极致简约：小图 = 大图等比缩放（与浮光掠影 230/320 相同的比例）。
@@ -2258,27 +2321,92 @@ class WeatherOverlay(QWidget):
         except Exception:
             return 0
 
-    def _almanac_weather_left_indent(self):
-        """岁序迁流：上方日期/天气行可见文字的最左缘（相对内容区左缘）。
+    def _label_ink_right(self, label):
+        """label 实际文字墨迹右缘（相对浮层窗口左缘）。
 
-        三行统一右对齐锚卡片右缘，日期行「图标+日期·星期·农历」与天气行
-        「城市 当前·最高·最低」的可见左缘取决于实际文本宽度。预警胶囊/详情
-        与七日天气要对齐到这里（用户 2026-12-24 定稿），而非贴内容区左缘。
-        两行都按最宽数字模板钉宽，此处取当前文本实测左缘，随城市/位数变化
-        由 _tick 的缩进检测触发重排。
+        用 QFontMetricsF.boundingRect(带 label 自身 alignment) 得到真实绘制
+        边界，已包含对齐方式、contentsMargins 与字体左右 bearing；与
+        _time_left_bearing 同一口径，不依赖 QLabel.sizeHint()。
         """
         try:
-            cw = self.almanac_panel.width()
-            # 三行统一预留了右侧描边余量，文字可见右缘 = cw - pad
-            right = cw - getattr(self, "_almanac_right_pad", 0)
-            fm_d = QFontMetricsF(self.g_date.font())
-            fm_w = QFontMetricsF(self.g_wx.font())
-            gd_sp = self.g_date_row.layout().spacing()
-            # 日期行整体最左缘 = 图标左缘（图标在日期左侧、与日期间隔 gd_sp）
-            date_left = right - (self.g_icon.width() + max(0, gd_sp) +
-                                 fm_d.width(self.g_date.text()))
-            wx_left = right - fm_w.width(self.g_wx.text())
-            return max(0, int(round(min(date_left, wx_left))))
+            if label is None or not label.text():
+                return None
+            fm = QFontMetricsF(label.font())
+            cm = label.contentsMargins()
+            r = QRectF(cm.left(), cm.top(),
+                       max(1, label.width() - cm.left() - cm.right()),
+                       max(1, label.height() - cm.top() - cm.bottom()))
+            # 布局起点用带 alignment 的 boundingRect（含钉宽/居中/右对齐偏移），
+            # 再加文本自身墨迹右缘 boundingRect(text).right()：不能用
+            # boundingRect(r, ...).right() 或 fm.width()，它们返回 advance 宽度，
+            # 比真实字形墨迹宽 9~22px（如 34px 的「--°」advance 68、墨迹 46），
+            # 会让详情右缘比上方文字超出一截。与 _time_left_bearing 完全对称。
+            layout = fm.boundingRect(r, label.alignment(), label.text())
+            ink = float(layout.x()) + float(fm.boundingRect(label.text()).right())
+            return float(label.mapTo(self, QPoint(0, 0)).x()) + ink
+        except Exception:
+            return None
+
+    def _label_ink_left(self, label):
+        """label 实际文字墨迹左缘（相对浮层窗口左缘），与 _label_ink_right 对称。
+
+        用于右对齐钉宽 label 求可见文字最左缘：布局起点 + 文本自身墨迹左
+        bearing，不依赖 QLabel.sizeHint() 或 advance 宽度，也不受钉宽左侧
+        空白影响。
+        """
+        try:
+            if label is None or not label.text():
+                return None
+            fm = QFontMetricsF(label.font())
+            cm = label.contentsMargins()
+            r = QRectF(cm.left(), cm.top(),
+                       max(1, label.width() - cm.left() - cm.right()),
+                       max(1, label.height() - cm.top() - cm.bottom()))
+            layout = fm.boundingRect(r, label.alignment(), label.text())
+            ink = float(layout.x()) + float(fm.boundingRect(label.text()).left())
+            return float(label.mapTo(self, QPoint(0, 0)).x()) + ink
+        except Exception:
+            return None
+
+    def _top_ink_right(self):
+        """上方右侧天气/日期文字的实际墨迹右缘（相对浮层窗口左缘）。
+
+        预警详情与七日天气必须对齐到这里，而不是卡片右缘：三种风格上方
+        右侧文字的对齐/钉宽方式不同（classic 钉宽居中、minimal 钉宽左对齐、
+        almanac 右对齐），实际墨迹右缘距卡片右缘 1~47px 不等。详情用
+        AlertDetailLabel 两端对齐到该线，避免长行「超出」或「短了」
+        （用户 2026-12-27 21:00 反馈）。
+        """
+        labels = {
+            "classic": (self.lbl_temp, self.lbl_range),
+            "minimal": (self.m3_temp, self.m3_date),
+            "almanac": (self.g_date, self.g_wx, self.g_time),
+        }.get(self._style_key(), ())
+        return max((v for lab in labels
+                    for v in (self._label_ink_right(lab),) if v is not None),
+                   default=float(self.width() - 1))
+
+    def _almanac_weather_left_indent(self):
+        """岁序迁流：上方日期/天气行可见内容的最左缘（相对内容区左缘）。
+
+        三行统一右对齐锚上方文字墨迹右缘，日期行「图标+日期·星期·农历」与
+        天气行「城市 当前·最高·最低」的可见左缘取决于实际内容宽度。预警胶囊/
+        详情与七日天气要对齐到最左的那一缘（用户 2026-12-24 定稿），而非贴
+        内容区左缘。
+
+        2026-12-27 修复：日期 label 按最宽数字模板钉宽、右对齐，月亮图标紧贴
+        钉宽日期左侧；此前用 fm_d.width(当前日期文本) 估算图标左缘，Windows
+        字体下钉宽比当前文本宽约 9px，把图标左缘估得偏右，导致预警/详情主线
+        锚到天气行、漏掉凸出的月亮图标（用户反馈「岁序迁流左侧稍微差点意思」）。
+        改为直接量真实几何：图标用 mapTo 左缘、天气用墨迹左缘，取两者最左，
+        字体无关，随钉宽/文本/城市变化由 _tick 缩进检测触发重排。
+        """
+        try:
+            sm = self.stack.contentsMargins().left()
+            icon_x = float(self.g_icon.mapTo(self, QPoint(0, 0)).x()) - sm
+            wx_x = self._label_ink_left(self.g_wx)
+            wx_x = (wx_x - sm) if wx_x is not None else icon_x
+            return max(0, int(round(min(icon_x, wx_x))))
         except Exception:
             return 0
 
@@ -2301,30 +2429,44 @@ class WeatherOverlay(QWidget):
         left = max(0, int(label_x) + self._time_left_bearing(label))
         return left
 
-    def _align_alert_to_time(self, label, label_x=0):
-        """把预警区与七日区左边缘对齐上方内容的可见左缘。
+    def _align_alert_to_time(self, label, label_x=0, card_w=None):
+        """把预警区与七日区左右缘对齐上方内容的可见墨迹左右缘。
 
         label_x 是时间 label 相对卡片内容区左边缘的 x（天气隐藏时经典风格
-        会把时间右移）。只改左内边距：预警正文在基准宽度内换行，七日行的
-        中间 stretch 吸收收窄的宽度，最右温度列仍贴卡片右缘，卡片宽度不变。
-        岁序迁流三行右对齐，预警/七日区对齐上方天气行可见文字最左缘
-        （见 _almanac_weather_left_indent）。
+        会把时间右移）。预警正文在基准宽度内换行，七日行的中间 stretch 吸收
+        收窄的宽度，卡片宽度不变。
+
+        右缘锚定 _top_ink_right（上方右侧天气/日期文字实际墨迹右缘），而非
+        卡片右缘：三风格上方右列钉宽/对齐方式不同，墨迹右缘距卡片右缘不同，
+        把详情贴到卡片右缘就会出现「相对上方不是短了就是超出了」。预警详情
+        与七日天气共用该右缘，长行文字换行右边界与上方文字严格齐平。
         """
         try:
             lay = self.alert_box.layout()
             cm = lay.contentsMargins()
             left = self._alert_time_indent_target(label, label_x)
             self._alert_time_bearing = left
-            if cm.left() != left:
-                lay.setContentsMargins(left, cm.top(), cm.right(), cm.bottom())
+            sm = self.stack.contentsMargins()
+            cw = self.width() if card_w is None else card_w
+            top_r = self._top_ink_right()
+            self._alert_top_right = top_r
+            # 详情用 AlertDetailLabel 两端对齐，每行右缘严格贴到 top_r，
+            # 七日天气右缘也严格落在 top_r，两者与上方文字右缘齐平。
+            right = max(0, int(round(cw - sm.right() - top_r)))
+            week_right = right
+            if cm.left() != left or cm.right() != right:
+                lay.setContentsMargins(left, cm.top(), right, cm.bottom())
             # 七日天气同样跟时间墨迹/预警左对齐：用户 0.2.99 反馈极简大卡里
             # 「今天/明天」比胶囊更靠左。与预警共用同一个缩进值，换字体、
             # 整点首位数字变化后一起重排，无需逐款手调。
             wlay = self.week.layout()
             wcm = wlay.contentsMargins()
-            week_left = max(0, left - DAY_ROW_GUTTER)
-            if wcm.left() != week_left:
-                wlay.setContentsMargins(week_left, wcm.top(), wcm.right(), wcm.bottom())
+            # 七日天气与预警胶囊/详情共用同一条左缘，右缘严格落在上方文字
+            # 墨迹右缘 top_r（不叠加换行离散补偿）。WeatherDayRow 自身左右
+            # 边距为 0，故这里就是最终可见左右缘。
+            week_left = max(0, left)
+            if wcm.left() != week_left or wcm.right() != week_right:
+                wlay.setContentsMargins(week_left, wcm.top(), week_right, wcm.bottom())
         except Exception:
             _write_exception("_align_alert_to_time")
 
@@ -3005,7 +3147,9 @@ class WeatherOverlay(QWidget):
         sep_h = min(top_h - px(8), int(round(base_sep_h * time_px / base_time_px)))
         self.m3_sep.setFixedSize(1, sep_h)
         self.min_panel.setFixedHeight(top_h)
-        m = (px(11), px(11), px(13), px(10))
+        # 右侧内边距收 0：上方天气行、预警详情、七日天气与卡片右缘严格齐平，
+        # 消除文字右侧那一截透明空白带（用户 2026-12-27 20:34 反馈「没有整体感」）。
+        m = (px(11), px(11), 0, px(10))
         self.stack.setContentsMargins(*m)
         # 横排两块间距 / 图标与温度间距同比缩放，保证小图就是大图的缩小版。
         gap = px(14)
@@ -3020,6 +3164,11 @@ class WeatherOverlay(QWidget):
         tw = max(1, int(round(max(fm_t.width("88:88"),
                                  fm_t.width(self.m3_time.text()) + 6))))
         self._m3_time_w = tw
+        # 必须先定宽再算预警左缩进：_alert_time_indent_target(minimal) 读
+        # m3_time 宽度与 AlignRight 求时间墨迹左缘；若留到后面才定宽，
+        # _align_alert_to_time 会按 Qt 默认 640px 算出 425/482 的巨值，把
+        # 预警区挤出卡片右缘（大小卡都受影响，且随 _tick 重排次数漂移）。
+        self.m3_time.setFixedWidth(tw)
         # 时间 label 高度按字体完整行框(ascent+descent)定，绝不被收紧后的
         # panel 高度钳制——否则大字体（default 92px 行框 134px）的墨迹会被裁。
         # holder 用完整行框、绝对定位的时间 label 溢出 panel 上下是允许的：
@@ -3039,15 +3188,15 @@ class WeatherOverlay(QWidget):
         need_w = tw + gap * 2 + 1 + right_w + m[0] + m[2]
         base_w = int(math.ceil(need_w))
         # 卡片样式与大小是独立设置：预警常驻区不改变卡片宽度，正文在基准
-        # 宽度内自动换行。先把预警区宽度钉到内容区宽度并激活布局，再取高度，
-        # 否则 sizeHint 用「不换行自然宽度」算出的行数偏少、文字溢出堆叠。
+        # 宽度内按两端对齐切行。先把预警区宽度钉到内容区宽度并激活布局，
+        # 再取高度，否则按「不换行自然宽度」算出的行数偏少、文字溢出堆叠。
         # 0.2.95「参考浮光掠影调整间距」：极简日期行只有一行、行框比墨迹高，
         # 实测日期->胶囊 10px，而浮光掠影农历->胶囊 6px。极简把预警区上边距
         # 收 4px 对齐浮光掠影；胶囊->正文仍是 ALERT_GAP，两处呼吸一致。
         self.alert_box.layout().setContentsMargins(0, max(0, self.ALERT_GAP - 4), 0, 0)
         # 用户 0.2.99 反馈：预警胶囊/正文要与上方时间数字左对齐。按当前字体
         # 的左侧 bearing 动态缩进，换字体/大小卡都自动生效，卡片宽度不变。
-        self._align_alert_to_time(self.m3_time, 0)
+        self._align_alert_to_time(self.m3_time, 0, card_w=base_w)
         show_alerts = bool((self.cfg or {}).get("show_alerts", True))
         alert_h = (self._alert_box_height(max(1, base_w - m[0] - m[2]))
                    if show_alerts else 0)
@@ -3155,7 +3304,9 @@ class WeatherOverlay(QWidget):
         # + 阴影余量定 pad，三行共用一个 pad 故严格齐平；不逐款手调、不整体
         # 移动卡片，新字体与大小卡缩放自动适用。
         base_pad = max(px(6), 14)
-        m = (px(11), px(10), px(13), px(10))
+        # 右侧内边距收 0：日期/天气行、预警详情、七日天气与卡片右缘严格齐平；
+        # 时间行的描边余量 pad 只把 g_time 自身矩形向右扩出，不占内容区右缘。
+        m = (px(11), px(10), 0, px(10))
         self.stack.setContentsMargins(*m)
         # 时间字号按 88:88 归一（各字体视觉宽度一致），用户倍率叠加其上；
         # 岁序迁流用粗体贴合参考图的大字重数字。
@@ -3183,16 +3334,17 @@ class WeatherOverlay(QWidget):
         date_px = px(19)
         wx_px = px(19)
         icon_sz = px(22)
-        self._white(self.g_date, date_px, pad_right=pad)
-        self._white(self.g_wx, wx_px, 500, pad_right=pad)
+        # 日期/天气行右缘贴卡片右缘：不再预留 pad（否则三行右侧空一截）；
+        # 只有时间行需要 pad 防斜体字形/阴影被裁，由下面 place_g_time 右扩消化。
+        self._white(self.g_date, date_px)
+        self._white(self.g_wx, wx_px, 500)
         self.g_icon.set_size(icon_sz)
-        # 按最宽数字模板钉宽：数值/位数变化时卡片宽度恒定、不跳动；
-        # 额外 +pad 抵消 setContentsMargins 右余量，保持文字可见宽度与右缘不变。
+        # 按最宽数字模板钉宽：数值/位数变化时卡片宽度恒定、不跳动。
         self.g_date.setFixedWidth(_fixed_digit_width(
-            self.g_date.font(), _ALMANAC_DATE_W_TPL) + pad)
+            self.g_date.font(), _ALMANAC_DATE_W_TPL))
         city = (self.snap or {}).get("city", "") or cfg.get("city", "")
         wx_tpl = (city + " " if city else "") + _ALMANAC_WX_W_TPL
-        self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)
+        self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl))
         date_h = max(icon_sz + px(4), px(24),
                      int(math.ceil(QFontMetricsF(self.g_date.font()).height())))
         wx_h = max(px(24), int(math.ceil(QFontMetricsF(self.g_wx.font()).height())))
@@ -3201,8 +3353,10 @@ class WeatherOverlay(QWidget):
         self.g_wx.setFixedHeight(wx_h)
         self.g_wx_row.setFixedHeight(wx_h)
         fm_t = QFontMetricsF(f_time)
+        # 时间占位宽度不含 pad；g_time 自身多出 pad 用于右对齐防裁，
+        # 其可见文字右缘与日期/天气/预警/七日共用卡片右缘。
         tw = max(1, int(round(max(fm_t.width("88:88"),
-                                  fm_t.width(self.g_time.text()) + pad)))) + pad
+                                  fm_t.width(self.g_time.text())))))
         # 竖排三行：时间占位高度按「数字墨迹高度 + 少量呼吸」定，不用完整
         # 字体行框（如 default 80px 行框 117px、墨迹仅 59px，行框会向下
         # 多顶出 ~29px 空白，加上行间距后时间→日期视觉间距过大，实测踩坑）。
@@ -3231,7 +3385,7 @@ class WeatherOverlay(QWidget):
         label_pad = (label_h - th) / 2.0
         self._g_text_w = self._almanac_text_width_key(k, fm_t)
         self.g_time_holder.setFixedSize(tw, th)
-        self.g_time.setFixedWidth(tw)
+        self.g_time.setFixedWidth(tw + pad)
         self.g_time.setFixedHeight(label_h)
         # 日期行↔天气行保持紧凑（2px）；时间→日期行用独立 spacer 撑开。
         # 0.3.2 间距一致性：以「时间墨迹底 → 下方首行」的统一呼吸
@@ -3269,13 +3423,17 @@ class WeatherOverlay(QWidget):
             gy = int(round(ink_y + offset - label_pad))
             hp = self.g_time_holder.mapTo(self, QPoint(0, 0))
             gy = max(gy, -(hp.y() - 2))
-            self.g_time.setGeometry(hp.x(), hp.y() + gy, tw, label_h)
+            self.g_time.setGeometry(hp.x(), hp.y() + gy, tw + pad, label_h)
         place_g_time()
         # 预警常驻区：上方三行右对齐，预警胶囊/正文与七日天气左缘对齐上方天气行
         # 可见左缘（_align_alert_to_time → _almanac_weather_left_indent），不贴卡片左缘。
+        # 右缘经 _align_alert_to_time 锚到上方三行文字墨迹右缘，不留随风格/
+        # 字体变化的空白带；时间行的描边余量由 g_time 向右扩 pad 单独消化。
         # 天气行到预警胶囊留出明显呼吸（ALERT_GAP+4），与参考图一致。
-        self.alert_box.layout().setContentsMargins(0, max(0, self.ALERT_GAP + 4), 0, 0)
-        self._align_alert_to_time(self.g_time, 0)
+        self.alert_box.layout().setContentsMargins(
+            0, max(0, self.ALERT_GAP + 4), 0, 0)
+        w = m[0] + content_w + m[2]
+        self._align_alert_to_time(self.g_time, 0, card_w=w)
         show_alerts = bool(cfg.get("show_alerts", True))
         alert_h = self._alert_box_height(max(1, content_w)) if show_alerts else 0
         if show_alerts and getattr(self, "_alerts", None):
@@ -3283,12 +3441,11 @@ class WeatherOverlay(QWidget):
         h = m[1] + panel_h + alert_h + m[3]
         if self.expanded and not small:
             h += self.row_h * len(getattr(self, "_rows", [])) + 6
-        w = m[0] + content_w + m[2]
         self.setFixedSize(w, h)
         # setFixedSize 后布局可能重排 holder 原点，再按最终坐标对齐一次时间/预警。
         gp.activate()
         place_g_time()
-        self._align_alert_to_time(self.g_time, 0)
+        self._align_alert_to_time(self.g_time, 0, card_w=w)
         scr = QApplication.desktop().availableGeometry(self)
         m_top, m_bottom, m_right = screen_margins(small)
         x = scr.right() - w - m_right
@@ -3443,8 +3600,9 @@ class WeatherOverlay(QWidget):
         top_h = max(left_h, weather_h) if show_weather else left_h
         # 四边距：内容区高度必须 == top 高度(top_h)，否则 QVBoxLayout 压缩浮层。
         # 大卡 156-(上11+下10)=135=top_h；小卡 120-(上13+下14)=93=top_h。
-        # 左右 bearing 补偿不变（大卡 11/13、小卡 13/14）。
-        m = (13, 13, 14, 14) if small else (11, 11, 13, 10)
+        # 左侧 bearing 补偿不变（大卡 11、小卡 13）；右侧内边距收 0，
+        # 由 _align_alert_to_time 把详情/七日右缘锚到上方文字墨迹右缘。
+        m = (13, 13, 0, 14) if small else (11, 11, 0, 10)
         self.stack.setContentsMargins(*m)
         self.top.setFixedHeight(top_h)
         self.right.setFixedHeight(top_h)
@@ -3531,7 +3689,7 @@ class WeatherOverlay(QWidget):
         # 与极致简约一致：胶囊/正文对齐时间墨迹左缘。天气隐藏时时间会被
         # 弹簧推到右侧，用同一套 label_x 计算即可让预警跟着时间移动。
         alert_tx = 0 if show_weather else max(0, self.left.width() - self.lbl_time.width())
-        self._align_alert_to_time(self.lbl_time, alert_tx)
+        self._align_alert_to_time(self.lbl_time, alert_tx, card_w=w)
         show_alerts = bool((self.cfg or {}).get("show_alerts", True))
         alert_h = (self._alert_box_height(max(1, w - m[0] - m[2]))
                    if show_alerts else 0)
@@ -3627,8 +3785,9 @@ class WeatherOverlay(QWidget):
                     self._apply_geometry()
             except Exception:
                 pass
-        # 时间首位数字的左侧 bearing 会随小时变化（如 11→12），预警和七日
-        # 行的左对齐都要跟着重排；只在 bearing 真变化时才算，避免每分钟刷新。
+        # 时间首位数字的左侧 bearing 会随小时变化（如 11→12），上方天气/日期
+        # 的墨迹右缘也可能随温度变化；预警和七日行的左右对齐都要跟着重排，
+        # 只在左右缘真变化时才算，避免每分钟刷新。
         # 无预警但展开七日时同样需要重排，不能只按 show_alerts 判断。
         _need_indent = bool(
             (getattr(self, "_alerts", None) and
@@ -3636,8 +3795,10 @@ class WeatherOverlay(QWidget):
             getattr(self, "expanded", False))
         if self.isVisible() and _need_indent:
             try:
-                if self._alert_time_indent_target() != getattr(
-                        self, "_alert_time_bearing", None):
+                if (self._alert_time_indent_target() != getattr(
+                        self, "_alert_time_bearing", None) or
+                        self._top_ink_right() != getattr(
+                            self, "_alert_top_right", None)):
                     self._apply_geometry()
             except Exception:
                 pass
@@ -3887,11 +4048,11 @@ class WeatherOverlay(QWidget):
         return ("#3A2A00", "#E8B400")  # 黄（含 c==02 / 橙色以下兜底）
 
     def _rebuild_alert_rows(self):
-        """重建预警常驻区：类型·级别徽标 + 正文（自动换行），大小卡都显示。
+        """重建预警常驻区：类型·级别徽标 + 正文（两端对齐），大小卡都显示。
 
         0.2.93 用户定稿：预警不再靠点击展开，也不再有「小卡圆点角标」；
         只要后端给了预警，就直接在时间/天气行下方完整铺开，宽度跟随卡片
-        内容宽度，正文 setWordWrap 后按实际高度撑开卡片，保证信息不被裁。
+        内容宽度，正文按实际行数撑开卡片，保证信息不被裁。
         """
         for w in getattr(self, "_alert_rows", []):
             try:
@@ -3935,17 +4096,20 @@ class WeatherOverlay(QWidget):
             head.setCursor(QCursor(Qt.PointingHandCursor))
             head.setToolTip("查看预警详情")
             head.mouseReleaseEvent = lambda e, al=a: self._open_alert_detail(al)
-            detail = QLabel(a.get("detail", "") or "")
-            detail.setWordWrap(True)
-            detail.setAttribute(Qt.WA_TranslucentBackground, True)
+            # 预警正文用两端对齐自绘标签：每行左右缘严格落在上方文字与胶囊
+            # 的左右缘，不再因 Windows 字体度量出现「不是短了就是超出了」。
+            detail = AlertDetailLabel(a.get("detail", "") or "")
             # 预警正文统一白色 + 柔光描边（与天气文字一致），不用级别色，
             # 深色/浅色壁纸上都清晰，字号随大小卡缩放。
             WeatherOverlay._white(detail, 11 if small else 13)
             # 所有风格（含岁序迁流）的预警胶囊与正文统一左对齐。
             a_align = Qt.AlignLeft
             detail.setAlignment(a_align)
+            # 胶囊按自身宽度左对齐；详情由 layout_lines 按可用宽度切行并
+            # 两端对齐绘制，Expanding 只保证其布局矩形不依赖字体 sizeHint 宽度。
+            detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
             box.addWidget(head, 0, a_align)
-            box.addWidget(detail, 0, a_align)
+            box.addWidget(detail, 0)
             self.alert_box.layout().addWidget(row)
             row.show()
             self._alert_rows.append(row)
@@ -3953,16 +4117,15 @@ class WeatherOverlay(QWidget):
     def _alert_box_height(self, content_w=None):
         """预警常驻区的实际高度（含上方间距），无预警为 0。
 
-        0.2.93 实测踩坑：QLabel.setWordWrap(True) 的 sizeHint().height() 用的是
-        「上一次布局宽度」而非当前内容宽度；我们刚把 alert_box 钉成卡片内容宽，
-        但 QVBoxLayout.activate() 不会重算子 QLabel 的 heightForWidth 缓存 →
-        sizeHint 返回「不换行的矮高度」，卡片按矮高度算 → 正文堆叠/底部被裁。
-        这里在给定宽度后逐个 QLabel 用 QFontMetrics.boundingRect(TextWordWrap)
-        按真实内容宽度求换行高度并 setFixedHeight，再让布局取 sizeHint；
-        这样行数与宽度一致，卡片高度才够，文字不再堆叠/裁切。
-        高度必须取 QLayout.sizeHint()：alert_box 被 setFixedHeight 后，
-        QWidget.sizeHint() 返回旧固定高度（切风格后预警区只剩 6px 的典型原因）。
-        content_w 传入当前卡片内容区宽度（两套几何各自算好后传入）。
+        0.2.93 踩坑：QLabel.setWordWrap(True) 的 sizeHint().height() 用的是
+        「上一次布局宽度」而非当前内容宽度；刚把 alert_box 钉成内容宽后
+        QVBoxLayout.activate() 不会重算 heightForWidth 缓存，卡片按矮高度算
+        → 正文堆叠/底部被裁。现由 AlertDetailLabel.layout_lines() 按当前宽度
+        显式切行并 setFixedHeight（与绘制同一套换行口径），行数与宽度一致。
+        高度逐行取行布局的 sizeHint 再补外层边距/间距：alert_box 被
+        setFixedHeight 后 QWidget.sizeHint() 返回旧固定高度，lay.sizeHint()
+        也会随父高度压缩，只有行布局的 sizeHint 反映真实内容高度。
+        content_w 传入当前卡片内容区宽度（三套几何各自算好后传入）。
         """
         if not getattr(self, "_alerts", None) or not self._alert_rows:
             return 0
@@ -3978,13 +4141,12 @@ class WeatherOverlay(QWidget):
                     inner_w = max(1, w - rcm.left() - rcm.right())
                     for i in range(rl.count()):
                         itw = rl.itemAt(i).widget()
-                        if isinstance(itw, QLabel) and itw.wordWrap():
-                            fm = QFontMetrics(itw.font())
-                            br = fm.boundingRect(
-                                0, 0, inner_w, 100000,
-                                Qt.TextWordWrap | Qt.AlignLeft, itw.text())
-                            need = int(math.ceil(max(fm.height(), br.height())))
-                            itw.setFixedHeight(need)
+                        if isinstance(itw, AlertDetailLabel):
+                            lines, fm = itw.layout_lines(
+                                inner_w - itw.contentsMargins().left()
+                                - itw.contentsMargins().right())
+                            itw.setFixedHeight(int(math.ceil(
+                                max(1, len(lines)) * fm.height())))
             # 关键：alert_box 上一轮已被 setFixedHeight(old_h)，QWidget.sizeHint()
             # 会直接返回这个固定高度（切到 minimal 后实测只剩 6px 上边距，
             # 胶囊/正文全不见了）。布局自己的 sizeHint 才反映真实内容高度。

@@ -2252,25 +2252,45 @@ mod tests {
                 qt.contains("label.alignment(), label.text())") &&
                 qt.contains("left = max(0, int(label_x) + self._time_left_bearing(label))"),
                 "预警左缩进须同时按 label 对齐方式与字体 bearing 计算：极致简约时间右对齐时不能偏左");
-        assert!(qt.contains("self._align_alert_to_time(self.m3_time, 0)") &&
-                qt.contains("self._align_alert_to_time(self.lbl_time, alert_tx)"),
-                "极致简约与浮光掠影都必须把预警胶囊/正文对齐时间墨迹左缘");
+        assert!(qt.contains("self._align_alert_to_time(self.m3_time, 0, card_w=base_w)") &&
+                qt.contains("self._align_alert_to_time(self.lbl_time, alert_tx, card_w=w)"),
+                "极致简约与浮光掠影都必须把预警胶囊/正文对齐时间墨迹左缘，并传入本轮最终卡片宽以锚定右缘");
         // 浮光掠影日期/农历必须共用时间墨迹左缘缩进，不能写死 6px：
         // dseg7 等字形左留白大的字体时间墨迹左缘达 29px，写死 6px 会让日期偏左。
         assert!(qt.contains("date_indent = self._time_left_bearing(self.lbl_time)") &&
                 qt.contains("self.lbl_date.setIndent(date_indent)") &&
                 qt.contains("self.lbl_lunar.setIndent(date_indent)"),
                 "浮光掠影日期/农历缩进须按时间墨迹左缘统一补偿，不能写死 6px");
-        assert!(qt.contains("wlay = self.week.layout()") &&
-                qt.contains("week_left = max(0, left - DAY_ROW_GUTTER)") &&
-                qt.contains("wlay.setContentsMargins(week_left, wcm.top(), wcm.right(), wcm.bottom())"),
-                "七日天气星期列必须与预警共用时间墨迹缩进，否则极简大卡里比胶囊更靠左");
+        // 上方文字行 / 预警详情 / 七日天气共用同一条左右缘：
+        // 右缘锚定上方文字的实际墨迹右缘 _top_ink_right（不是卡片右缘），
+        // 详情用 AlertDetailLabel 两端对齐保证长行右缘严格贴该线，不再因
+        // Windows 字体度量出现「不是短了就是超出了」；详情 Expanding 撑满，
+        // 不能依赖 QLabel.sizeHint 宽度；七日行左右边距为 0、缩进完全由
+        // week_lay 给出，与 alert_box 共用同一左右缘。
+        assert!(qt.contains("class AlertDetailLabel(QLabel):") &&
+                qt.contains("def layout_lines(self, width):") &&
+                qt.contains("detail = AlertDetailLabel(a.get(\"detail\", \"\") or \"\")") &&
+                qt.contains("detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)") &&
+                qt.contains("box.addWidget(head, 0, a_align)\n            box.addWidget(detail, 0)") &&
+                qt.contains("lay.setContentsMargins(0, 0, 0, 0)") &&
+                qt.contains("wlay = self.week.layout()") &&
+                qt.contains("week_left = max(0, left)") &&
+                qt.contains("right = max(0, int(round(cw - sm.right() - top_r)))") &&
+                qt.contains("week_right = right") &&
+                qt.contains("wlay.setContentsMargins(week_left, wcm.top(), week_right, wcm.bottom())"),
+                "上方文字 / 预警详情 / 七日天气须共用同一墨迹左右缘，详情须两端对齐且不得依赖字体相关的 sizeHint 宽度");
+        let m3_set_w = qt.find("self.m3_time.setFixedWidth(tw)").unwrap();
+        let m3_align = qt.find("self._align_alert_to_time(self.m3_time, 0, card_w=base_w)").unwrap();
+        assert!(m3_set_w < m3_align,
+                "极致简约须先定宽 m3_time 再算预警左缩进，否则预警被挤出卡片右缘");
         assert!(qt.contains("def _alert_time_indent_target(self, label=None, label_x=None):") &&
                 qt.contains("left = self._alert_time_indent_target(label, label_x)") &&
                 qt.contains("self._alert_time_bearing = left") &&
+                qt.contains("self._alert_top_right = top_r") &&
                 qt.contains("self._alert_time_indent_target() != getattr(") &&
+                qt.contains("self._top_ink_right() != getattr(") &&
                 qt.contains("getattr(self, \"expanded\", False)"),
-                "时间首位 bearing 随小时变化时须重排预警和七日行，无预警但展开时也要重排");
+                "时间首位 bearing 或上方文字墨迹右缘变化时须重排预警和七日行，无预警但展开时也要重排");
         // 切标签卡顿：另一视图的大图在线程里预取，只填缓存不改显示；
         // 缩略图整批建好再统一刷新，避免逐张 addWidget 的中间绘制。
         assert!(qt.contains("class MainImagePrefetchTask(QRunnable)") &&
@@ -2574,8 +2594,10 @@ mod tests {
                 "须有预警内容重建函数");
         assert!(qt.contains("small = self.size_mode == \"small\""),
                 "预警区须按大/小卡分别设字号");
-        assert!(qt.contains("detail.setWordWrap(True)"),
-                "预警正文须自动换行，保证信息完整显示");
+        assert!(qt.contains("detail = AlertDetailLabel(a.get(\"detail\", \"\") or \"\")") &&
+                qt.contains("p.drawText(QPointF(x, y), ch)") &&
+                qt.contains("spacing = (extra / gaps)"),
+                "预警正文须两端对齐逐字换行，保证信息完整显示且每行右缘严格齐平");
         assert!(qt.contains("class AlertPill(QLabel)"),
                 "预警徽标须为自绘胶囊（QSS 实底在 deepin X11 会溢出盖住正文）");
         assert!(qt.contains("\"%s%s预警\" % (typ, level)"),
@@ -2620,8 +2642,9 @@ mod tests {
                 "预警正文须白色 + 柔光描边，不再用级别色（黄色）");
         assert!(!qt.contains("bg if bg not in (\"#FFFFFF\",)"),
                 "预警正文不得再按级别色着色");
-        assert!(qt.contains("QFontMetrics(itw.font())"),
-                "须按当前内容宽度用 QFontMetrics 求真实换行高度，避免正文堆叠/裁切");
+        assert!(qt.contains("lines, fm = itw.layout_lines(") &&
+                qt.contains("max(1, len(lines)) * fm.height()"),
+                "须按当前内容宽度用 AlertDetailLabel.layout_lines 求真实换行高度（与绘制同口径），避免正文堆叠/裁切");
         // 0.2.94：切风格后预警不显示，根因是 alert_box 被 setFixedHeight 后
         // QWidget.sizeHint() 永远返回旧固定高度（minimal 下只剩 6px 上边距）。
         assert!(qt.contains("row_w.layout().sizeHint().height()"),
@@ -2875,8 +2898,8 @@ mod tests {
                 qt.contains("_ALMANAC_DATE_W_TPL") && qt.contains("_ALMANAC_WX_W_TPL"),
                 "岁序迁流须定义日期/天气整行的固定宽度模板");
         assert!(qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(") &&
-                qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)"),
-                "岁序迁流日期行与天气行须钉固定宽度（含右描边余量）");
+                qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl))"),
+                "岁序迁流日期行与天气行须钉固定宽度（右缘贴卡片右缘，不预留描边余量）");
     }
 
     #[test]
@@ -2932,7 +2955,7 @@ mod tests {
                 qt.contains("self.g_time.hide()") &&
                 qt.contains("self.g_time.setVisible(key == \"almanac\")") &&
                 qt.contains("hp = self.g_time_holder.mapTo(self, QPoint(0, 0))") &&
-                qt.contains("self.g_time.setGeometry(hp.x(), hp.y() + gy, tw, label_h)") &&
+                qt.contains("self.g_time.setGeometry(hp.x(), hp.y() + gy, tw + pad, label_h)") &&
                 qt.contains("place_g_time()") &&
                 qt.contains("label_h = max(th, int(math.ceil(cap_h + 16 + 2 * abs(ink_bias))))"),
                 "岁序迁流时间须挂顶层窗口并按窗口绝对坐标定位，避免父控件矩形裁切数字，且阴影余量须 >=16px");
@@ -2940,22 +2963,33 @@ mod tests {
         // 文字贴右缘时末位数字（如「1」）会被平切；必须用 setContentsMargins
         // 留右余量而非 QSS padding-right（后者配合 AlignRight 会把整串数字左移
         // 约 20px 并裁掉首位数字，导致时间相对下方两行缩进、三行不齐）。
-        // 钉宽 +pad 补偿保证三行可见右缘仍齐平、预警/七日左缘同步扣除 pad。
+        // 卡片右边距收 0；仅时间行用 setContentsMargins 预留描边余量 pad，
+        // 并把 g_time 自身向右扩 pad 消化，使三行可见文字右缘齐平。
+        // 预警详情/七日天气右缘锚定 _top_ink_right（上方文字实际墨迹右缘），
+        // 而非卡片右缘，避免三风格右列钉宽/对齐不同导致「不是短了就是超出了」。
         assert!(qt.contains("def _white(w, size, weight=400, pad_top=0, pad_bottom=0, pad_right=0):") &&
                 qt.contains("w.setContentsMargins(0, 0, pad_right, 0)") &&
                 !qt.contains("padding-right:%dpx;") &&
                 qt.contains("base_pad = max(px(6), 14)") &&
-                qt.contains("m = (px(11), px(10), px(13), px(10))") &&
+                qt.contains("m = (px(11), px(10), 0, px(10))") &&
+                qt.contains("m = (px(11), px(11), 0, px(10))") &&
+                qt.contains("m = (13, 13, 0, 14) if small else (11, 11, 0, 10)") &&
                 qt.contains("x = scr.right() - w - m_right") &&
                 qt.contains("self._almanac_right_pad = pad") &&
                 qt.contains("f_time = self._almanac_time_font(self.g_time, base_time_px, scale,\n                                         pad_right=base_pad)") &&
-                qt.contains("self._white(self.g_date, date_px, pad_right=pad)") &&
-                qt.contains("self._white(self.g_wx, wx_px, 500, pad_right=pad)") &&
-                qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(\n            self.g_date.font(), _ALMANAC_DATE_W_TPL) + pad)") &&
-                qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl) + pad)") &&
-                qt.contains("fm_t.width(self.g_time.text()) + pad)))) + pad") &&
-                qt.contains("right = cw - getattr(self, \"_almanac_right_pad\", 0)"),
-                "岁序迁流右对齐三行须用 setContentsMargins 预留描边余量防末位数字被裁、且不得用 QSS padding-right 裁字，可见右缘与预警左缘同步补偿");
+                qt.contains("self._white(self.g_date, date_px)") &&
+                qt.contains("self._white(self.g_wx, wx_px, 500)") &&
+                qt.contains("self.g_date.setFixedWidth(_fixed_digit_width(\n            self.g_date.font(), _ALMANAC_DATE_W_TPL))") &&
+                qt.contains("self.g_wx.setFixedWidth(_fixed_digit_width(self.g_wx.font(), wx_tpl))") &&
+                qt.contains("tw = max(1, int(round(max(fm_t.width(\"88:88\"),\n                                  fm_t.width(self.g_time.text())))))") &&
+                qt.contains("self.g_time.setFixedWidth(tw + pad)") &&
+                qt.contains("self.g_time.setGeometry(hp.x(), hp.y() + gy, tw + pad, label_h)") &&
+                qt.contains("def _label_ink_right(self, label):") &&
+                qt.contains("layout.x()) + float(fm.boundingRect(label.text()).right())") &&
+                qt.contains("def _label_ink_left(self, label):") &&
+                qt.contains("layout.x()) + float(fm.boundingRect(label.text()).left())") &&
+                qt.contains("def _top_ink_right(self):"),
+                "岁序迁流三行与预警/七日须锚定上方文字实际墨迹右缘，仅时间行用 setContentsMargins + 右扩 pad 防末位数字被裁，且不得用 QSS padding-right 裁字");
         // 0.3.2「同字体大卡完整、小卡末位数字明显不同」根因：Fugaz One 等斜体
         // 字形的轮廓越过 advance 右缘（小卡 +11.7px、Black Ops One +16.5px），
         // 而 QGraphicsDropShadowEffect 裁到 label 矩形，固定 pad=14 只够覆盖
@@ -2987,12 +3021,21 @@ mod tests {
                 qt.contains("if self._style_key() == \"almanac\":\n            return self._almanac_weather_left_indent()") &&
                 qt.contains("left = self._alert_time_indent_target(label, label_x)"),
                 "岁序迁流预警/七日须按上方天气行可见左缘动态缩进对齐，且对齐口径须与 _tick 检测共用");
+        // 2026-12-27「岁序迁流左侧稍微差点意思」：月亮图标是日期行最左可见元素，
+        // 用 fm_d.width(当前日期文本) 估算其在钉宽右对齐日期左侧的左缘，Windows
+        // 字体下钉宽比当前文本宽约 9px → 预警/详情主线锚到天气行、漏掉凸出图标。
+        // 改按真实几何量：图标 mapTo 左缘 + 天气行墨迹左缘取最左，字体无关。
+        assert!(qt.contains("icon_x = float(self.g_icon.mapTo(self, QPoint(0, 0)).x()) - sm") &&
+                qt.contains("wx_x = self._label_ink_left(self.g_wx)") &&
+                qt.contains("return max(0, int(round(min(icon_x, wx_x))))") &&
+                !qt.contains("fm_d.width(self.g_date.text())"),
+                "岁序迁流左缘须取月亮图标与天气行真实几何最左缘，不得用当前日期文本宽度估算钉宽图标位置");
         assert!(qt.contains("a_align = Qt.AlignLeft"),
                 "岁序迁流预警胶囊与正文须左对齐");
-        assert!(qt.contains("self.alert_box.layout().setContentsMargins(0, max(0, self.ALERT_GAP + 4), 0, 0)") &&
+        assert!(qt.contains("0, max(0, self.ALERT_GAP + 4), 0, 0)") &&
                 qt.contains("alert_h = self._alert_box_height(max(1, content_w)) if show_alerts else 0") &&
                 qt.contains("if self.expanded and not small:\n            h += self.row_h * len(getattr(self, \"_rows\", [])) + 6"),
-                "岁序迁流天气行到预警胶囊须留出宽松呼吸，并计入预警常驻高度、大卡展开七日天气");
+                "岁序迁流天气行到预警胶囊须留出宽松呼吸，预警与七日右缘须与上方三行墨迹右缘齐平，并计入预警常驻高度、大卡展开七日天气");
         // 间距一致性：时间占位按墨迹高度（不用完整行框避免空一大截），
         // 时间→日期用统一呼吸 TIME_FOLLOW_GAP（对齐极致简约时间→预警胶囊 17px）
         // 反推 spacer 高度，日期↔天气行紧凑 gap=px(2)，大小卡同比缩放。
