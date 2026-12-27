@@ -3,7 +3,7 @@
 
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::Shell::{
@@ -44,9 +44,7 @@ pub(crate) fn silent_command<S: AsRef<OsStr>>(program: S) -> std::process::Comma
 }
 
 /// 设置系统壁纸：SPI_SETDESKWALLPAPER 支持 JPG/PNG，写入注册表并广播变更。
-/// Windows 壁纸实际由 gallery 前端经 Qt/PowerShell 写入，本封装保留为平台能力
-/// 与跨端断言锚点（SPI_SETDESKWALLPAPER），暂未从 Rust 侧直接调用。
-#[allow(dead_code)]
+/// 成功后把绝对路径记到状态目录，供开机兜底核对系统壁纸是否被登录阶段覆盖。
 pub fn set_wallpaper(path: &Path) -> bool {
     let wide = to_wide(path);
     // SPI_SETDESKWALLPAPER 的 pvparam 是宽字符串指针（PCWSTR）。
@@ -58,7 +56,133 @@ pub fn set_wallpaper(path: &Path) -> bool {
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         )
     };
-    ok != 0
+    let ok = ok != 0;
+    if ok {
+        remember_wallpaper(path);
+    }
+    ok
+}
+
+/// 记录「上次成功设置的壁纸」绝对路径，独立于 state.json 避免与业务写状态竞争。
+fn remember_wallpaper(path: &Path) {
+    let file = last_wallpaper_file();
+    if let Some(dir) = file.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("[warn] 创建壁纸记录目录失败: {e}");
+            return;
+        }
+    }
+    if let Err(e) = std::fs::write(&file, path.to_string_lossy().as_bytes()) {
+        eprintln!("[warn] 记录当前壁纸失败: {e}");
+    }
+}
+
+fn last_wallpaper_file() -> PathBuf {
+    crate::platform::state_dir().join("last_wallpaper.txt")
+}
+
+fn last_wallpaper_path() -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(last_wallpaper_file()).ok()?;
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(s);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// 读取 HKCU\Control Panel\Desktop\Wallpaper（REG_SZ / REG_EXPAND_SZ）。
+fn current_wallpaper_path() -> Option<PathBuf> {
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let key = to_wide(r"Control Panel\Desktop");
+    let val = to_wide("Wallpaper");
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut kind: u32 = 0;
+        let mut buf = [0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        let ret = RegQueryValueExW(
+            hkey,
+            val.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            buf.as_mut_ptr() as *mut u8,
+            &mut len,
+        );
+        RegCloseKey(hkey);
+        // REG_SZ = 1，REG_EXPAND_SZ = 2
+        if ret != 0 || (kind != REG_SZ && kind != 2) {
+            return None;
+        }
+        let units = (len as usize) / 2;
+        let units = units.min(buf.len());
+        let units = units.min(buf[..units].iter().position(|&c| c == 0).unwrap_or(units));
+        let s = String::from_utf16_lossy(&buf[..units]);
+        let s = s.trim().trim_matches('"');
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+}
+
+/// 规范化后比较两条 Windows 路径（忽略大小写与斜杠方向）。
+fn same_wallpaper_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        p.to_string_lossy()
+            .trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .to_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+/// 开机壁纸兜底：登录阶段 Explorer 重建桌面、主题/个性化刷新或「Windows 聚焦」
+/// 可能把 HKCU\Control Panel\Desktop\Wallpaper 改回系统默认；而本程序在收藏/用户
+/// 选定模式下启动不主动重设壁纸，导致桌面停在系统壁纸。
+/// 这里在登录后分几轮复查注册表壁纸路径与上次成功设置的路径，不一致就补设；
+/// 不依赖网络下载，即使当日新图还没下下来也能保证不停在系统默认壁纸。
+pub fn spawn_boot_restore_guard() {
+    std::thread::spawn(|| {
+        for wait in [3u64, 8, 15, 25] {
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+            let Some(target) = last_wallpaper_path() else { continue };
+            let stale = current_wallpaper_path()
+                .map(|cur| !same_wallpaper_path(&cur, &target))
+                .unwrap_or(true);
+            if !stale {
+                break;
+            }
+            if set_wallpaper(&target) {
+                eprintln!("[info] 开机壁纸兜底：已恢复轻格壁纸 {}", target.display());
+            }
+        }
+    });
+}
+
+/// 开机立即把系统壁纸校准为关机前那张，优先于 tray::spawn_startup_apply 执行。
+/// 收藏/用户选定模式下 startup_apply 会直接 return，此处保证登录阶段 Explorer
+/// 重建桌面 / 主题刷新后不会先闪成系统默认壁纸；每日壁纸模式随后照常切当日壁纸。
+pub fn restore_last_wallpaper_on_boot() {
+    let Some(target) = last_wallpaper_path() else {
+        return;
+    };
+    let stale = current_wallpaper_path()
+        .map(|cur| !same_wallpaper_path(&cur, &target))
+        .unwrap_or(true);
+    if stale {
+        if set_wallpaper(&target) {
+            eprintln!("[info] 开机已恢复关机前壁纸 {}", target.display());
+        }
+    }
 }
 
 /// 通知：与 Linux 侧 notify-send 对齐，所有通知都用 Windows 系统托盘气泡呈现。

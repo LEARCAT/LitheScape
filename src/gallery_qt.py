@@ -205,8 +205,9 @@ DARK = {
 }
 
 # Windows 侧「浅色 / 深色」采用 Windows 系统 Fluent 配色，与系统风格统一；
-# Linux 侧继续沿用上游 LIGHT / DARK。默认强调色随系统 DWM AccentColor 动态读取
-# （见 _win_system_accent），手选「主题颜色」仍可覆盖。
+# Linux 侧继续沿用上游 LIGHT / DARK。浅色下默认强调色随系统 DWM AccentColor
+# 动态读取（见 _win_system_accent），手选「主题颜色」仍可覆盖；深色下两端
+# 均忽略主题颜色，统一中性灰白高亮（对齐 Linux 0.2.89）。
 LIGHT_WIN = dict(LIGHT)
 LIGHT_WIN.update({
     "bg": "#F3F3F3", "surface": "#FFFFFF", "text": "#1A1A1A",
@@ -224,7 +225,7 @@ DARK_WIN.update({
     "bg": "#202020", "surface": "#2B2B2B", "text": "#FFFFFF",
     "muted": "#A6A6A6",
     "border": "#3F3F3F", "border_soft": "#333333", "border_strong": "#5C5C5C",
-    "accent": "#60CDFF", "accent2": "#9BE2FF",
+    "accent": "#D8DCE3", "accent2": "#AEB4BF",
     "btn": "#333333", "btn_hover": "#404040", "thumb": "#3F3F3F",
     "navbg": (32, 32, 32, 225),
     "shadow": (0, 0, 0, 120),
@@ -5457,7 +5458,12 @@ class Gallery(QWidget):
         self.pix_cache = {}      # enddate -> QPixmap（大图原图）
         self.thumb_cache = {}    # enddate -> QPixmap（缩略图小图，只存缩放后尺寸）
         self.last_applied = -1
-        self._suppress_apply = False
+        # 常驻 Qt 进程可能由天气浮层在开机时自动拉起（Windows 开机自启），
+        # 此时并未收到托盘 show_gallery 命令；首帧 _render 触发的 apply_current
+        # 不得用默认 view="all" 把桌面壁纸覆盖成每日壁纸。首次 apply_current
+        # 消费该标志后即恢复正常的切图逻辑。
+        self._suppress_apply = True
+        self._boot_view_synced = False
         self.applying = False
         self.fatal_ticks = 0
         self.win_id = 0
@@ -5851,11 +5857,15 @@ class Gallery(QWidget):
     def apply_theme(self, dark, accent_override=None):
         if IS_WIN:
             c = dict(DARK_WIN if dark else LIGHT_WIN)
-            # Windows 浅/深均跟随系统强调色；手选「主题颜色」可覆盖。
-            if accent_override:
+            # 与 Linux 0.2.89 一致：深色面板走中性灰白，主题颜色在深色下无效；
+            # 浅色下「主题颜色 = 自动」读 DWM 系统强调色，手选 12 色可覆盖。
+            if dark:
+                c["accent"] = "#D8DCE3"
+                c["accent2"] = "#AEB4BF"
+            elif accent_override:
                 c["accent"], c["accent2"] = accent_override
             else:
-                c["accent"], c["accent2"] = _win_system_accent(dark)
+                c["accent"], c["accent2"] = _win_system_accent(False)
         else:
             c = dict(DARK if dark else LIGHT)
             # 0.2.89：Linux 深色面板走纯黑白灰，主题颜色设置在深色下无效。
@@ -6042,6 +6052,20 @@ class Gallery(QWidget):
             return
         self.items = data.get("items", [])
         self._visible_cache = None
+        # 开机自动拉起的常驻进程首次加载：按后端当前壁纸来源对齐视图与选中项，
+        # 并让 last_applied 对准当前壁纸，避免首帧 _render 把壁纸改成每日那张。
+        if not self._boot_view_synced:
+            self._boot_view_synced = True
+            wv = data.get("wallpaper_view") or ""
+            wm = data.get("wallpaper_mode") or ""
+            if wv in ("all", "fav"):
+                self.view = wv
+            elif wm == "favorite":
+                self.view = "fav"
+            cur_idx = data.get("current_index", -1)
+            if isinstance(cur_idx, int) and cur_idx >= 0:
+                self.last_applied = cur_idx
+                self.cur_id[self.view] = cur_idx
         theme = data.get("theme", "light")
         # 0.2.89：后端 theme 是系统 gtk 主题，只作为「跟随系统」模式的依据，
         # 不能再直接 apply_theme 覆盖用户设定的 ui_mode。否则数据每 60s 过期
@@ -6457,21 +6481,20 @@ class Gallery(QWidget):
         color = prefs.get("theme_color", "system")
         color = THEME_COLOR_ALIAS.get(color, color)
         if IS_WIN:
-            # Windows 浅/深配色均用系统 Fluent 色板；「主题颜色 = 自动」读
-            # DWM 系统强调色，在深/浅色下同样生效；手选取对应深浅变体。
-            accent = (_win_system_accent(dark) if color == "system"
+            # Windows 浅/深背景用系统 Fluent 色板；浅色下「主题颜色 = 自动」读
+            # DWM 系统强调色，手选 12 色可覆盖；深色下按 Linux 0.2.89 规则忽略
+            # 主题颜色，统一中性灰白高亮。
+            accent = (_win_system_accent(False) if color == "system"
                       else palette.get(color))
-            key = (dark, accent)
-            arg = accent
         else:
             if color == "system":
                 sysc = getattr(self, "_system_accent", "#308CC6") or "#308CC6"
                 accent = (sysc, sysc)
             else:
                 accent = palette.get(color)
-            # Linux 深色下主题色无效：accent 传 None，apply_theme 用 DARK 的中性灰白。
-            key = (dark, None if dark else accent)
-            arg = None if dark else accent
+        # 深色下主题色无效：accent 传 None，apply_theme 用中性灰白高亮。
+        key = (dark, None if dark else accent)
+        arg = None if dark else accent
         if getattr(self, "_theme_key", None) == key:
             return
         self._theme_key = key

@@ -157,22 +157,25 @@ pub fn restore_slideshow(raw: &str) -> bool {
     }
 }
 
-/// 开机壁纸兜底：Windows 无需 DDE 恢复表校准。
+/// 开机壁纸兜底：Linux 复查 DDE 恢复表并补设，Windows 比对注册表壁纸路径并补设。
 pub fn spawn_boot_restore_guard() {
+    #[cfg(windows)]
+    win::spawn_boot_restore_guard();
     #[cfg(not(windows))]
     crate::bing::spawn_boot_restore_guard();
 }
 
-/// 开机校准恢复表：Windows 无操作。
+/// 开机校准上次壁纸：Windows 立即用 last_wallpaper.txt 恢复关机前那张，
+/// Linux 校准 DDE 恢复表；均须早于 spawn_startup_apply 执行。
 pub fn calibrate_restore_on_boot() {
+    #[cfg(windows)]
+    win::restore_last_wallpaper_on_boot();
     #[cfg(not(windows))]
     crate::bing::calibrate_restore_on_boot();
 }
 
-/// 对齐收藏轮播计时基准：Windows 无操作。
-#[cfg_attr(windows, allow(unused_variables))]
+/// 对齐收藏轮播计时基准：两端均需在开机时重置，避免关机时长被算进间隔。
 pub fn sync_rotation_baseline(enddate: &str) {
-    #[cfg(not(windows))]
     crate::bing::sync_rotation_baseline(enddate);
 }
 

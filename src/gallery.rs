@@ -1320,11 +1320,20 @@ fn gallery_items_json(shared: &Shared) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// PyQt5 画廊的数据接口：items + 系统主题
+/// PyQt5 画廊的数据接口：items + 系统主题 + 当前壁纸模式/选中项。
+/// 常驻 Qt 进程由天气浮层在开机时自动拉起，需据此对齐初始视图与选中项，
+/// 避免首帧用默认 view=all 把收藏壁纸覆盖成每日壁纸。
 fn gallery_data_json(shared: &Shared) -> String {
     let items = gallery_items_json(shared);
     let theme = if system_dark() { "dark" } else { "light" };
-    format!("{{\"items\":{items},\"theme\":\"{theme}\"}}")
+    let st = crate::config::load_state();
+    format!(
+        "{{\"items\":{items},\"theme\":\"{theme}\",\"wallpaper_view\":{},\"wallpaper_mode\":{},\"last_date\":{},\"current_index\":{}}}",
+        escape_json(&st.wallpaper_view),
+        escape_json(&st.wallpaper_mode),
+        escape_json(&st.last_date),
+        st.current_index
+    )
 }
 
 
@@ -3214,11 +3223,14 @@ mod tests {
                 qt.contains("self.cwc_name.setStyleSheet(\"font-size:9px;\")") &&
                 !qt.contains("floor = 10 if IS_WIN else 9"),
                 "Windows 当前壁纸卡标题字号须与 Linux 上游一致，不设 Windows 下限特例");
-        // Windows 浅/深色配色采用系统 Fluent 色板 + DWM 强调色，与 Linux 上游分离
+        // Windows 浅/深色配色采用系统 Fluent 色板 + DWM 强调色，与 Linux 上游分离；
+        // 深色下主题颜色无效（对齐 Linux 0.2.89），仅浅色跟随 DWM 系统强调色
         assert!(qt.contains("LIGHT_WIN") && qt.contains("DARK_WIN") &&
                 qt.contains("def _win_apps_dark") && qt.contains("def _win_system_accent") &&
-                qt.contains("AccentColor"),
-                "Windows 浅/深色配色须采用 Windows 系统配色与 DWM 强调色");
+                qt.contains("AccentColor") &&
+                qt.contains("key = (dark, None if dark else accent)") &&
+                !qt.contains("_win_system_accent(dark) if color == \"system\""),
+                "Windows 浅/深色须用系统配色，且深色下主题颜色须无效（与 Linux 一致）");
         // 用户级安装包（对齐 LitheTouch）与构建脚本版本单一来源
         assert!(iss.contains("PrivilegesRequired=lowest") &&
                 iss.contains("Programs\\LitheScape") &&
@@ -3281,6 +3293,62 @@ mod tests {
                 iss.contains("function CanWriteToDir(const Dir: String): Boolean") &&
                 iss.contains("D:\\LitheSoft\\LitheScape"),
                 "默认安装目录须为 D:\\LitheSoft\\LitheScape，D 盘不可用时回退用户目录并检测写权限");
+    }
+
+    #[test]
+    fn windows_boot_wallpaper_restore_wired_end_to_end() {
+        // 开机壁纸兜底：所有壁纸设置入口收口到 platform::set_wallpaper，
+        // Windows 侧成功后记录绝对路径，开机分轮比对注册表壁纸并补设。
+        let plat = include_str!("platform.rs");
+        let win = include_str!("platform/win.rs");
+        let bing = include_str!("bing.rs");
+        let main_rs = include_str!("main.rs");
+        let tray = include_str!("tray.rs");
+
+        assert!(main_rs.contains("platform::spawn_boot_restore_guard()"),
+                "启动时须拉起开机壁纸兜底");
+        assert!(plat.contains("win::restore_last_wallpaper_on_boot()") &&
+                win.contains("pub fn restore_last_wallpaper_on_boot()") &&
+                tray.contains("if is_favorite_mode()") &&
+                !tray.contains("load_daily_mode().enabled"),
+                "Windows 须开机恢复关机前壁纸，模式判定按收藏/每日与 Linux 一致");
+        assert!(plat.contains("crate::bing::sync_rotation_baseline(enddate)") &&
+                !plat.contains("cfg_attr(windows, allow(unused_variables))"),
+                "开机对齐收藏轮播计时基准须在 Windows 生效，避免开机立刻轮换覆盖上次壁纸");
+        assert!(plat.contains("pub fn spawn_boot_restore_guard()") &&
+                plat.contains("win::spawn_boot_restore_guard()"),
+                "platform 须把 Windows 开机兜底转发到 win 实现");
+        assert!(bing.matches("crate::platform::set_wallpaper(&dest)").count() >= 2,
+                "每日/预览壁纸入口均须经 platform::set_wallpaper，保证成功后记录壁纸路径");
+        assert!(win.contains("pub fn spawn_boot_restore_guard()") &&
+                win.contains("pub fn set_wallpaper(path: &Path)") &&
+                win.contains("remember_wallpaper(path)") &&
+                win.contains(r"Control Panel\Desktop") &&
+                win.contains("\"Wallpaper\"") &&
+                win.contains("SPI_SETDESKWALLPAPER"),
+                "Windows 须记录上次壁纸、读注册表 Wallpaper 核对并在不一致时补设");
+    }
+
+    #[test]
+    fn qt_boot_never_overwrites_wallpaper_with_default_view() {
+        // 常驻 Qt 进程由天气浮层开机拉起时没有托盘 show_gallery 命令，
+        // 默认 view="all" + last_applied=-1 会让首帧 apply_current 发
+        // /set/<今日>?view=all 把收藏壁纸覆盖成每日壁纸。
+        // 后端 /data 须回传当前壁纸视图/模式与选中项，Qt 首帧须抑制 /set。
+        let gal = include_str!("gallery.rs");
+        let qt = include_str!("gallery_qt.py");
+        let data_fn = &gal[gal.find("fn gallery_data_json").unwrap()
+            ..gal.find("#[cfg(test)]").unwrap()];
+        assert!(data_fn.contains("wallpaper_view") &&
+                data_fn.contains("wallpaper_mode") &&
+                data_fn.contains("current_index") &&
+                data_fn.contains("load_state()"),
+                "/data 须回传当前壁纸视图/模式与选中项，供 Qt 首帧对齐");
+        assert!(qt.contains("self._suppress_apply = True") &&
+                qt.contains("self._boot_view_synced = False") &&
+                qt.contains("if not self._boot_view_synced:") &&
+                qt.contains("self.last_applied = cur_idx"),
+                "常驻 Qt 进程启动首帧须抑制 /set 并对齐当前壁纸，不得覆写桌面壁纸");
     }
 
     #[test]
