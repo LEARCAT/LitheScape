@@ -6307,6 +6307,13 @@ class Gallery(QWidget):
             sp = http_json("/smartpause") or {}
         except Exception:
             sp = {}
+        # Linux deepin 专属：同步锁屏壁纸开关（默认开启，跟随桌面壁纸）
+        lock_sync = {}
+        if not IS_WIN:
+            try:
+                lock_sync = http_json("/locksync") or {}
+            except Exception:
+                lock_sync = {}
         try:
             prefs = http_json("/prefs") or {}
         except Exception:
@@ -6357,6 +6364,11 @@ class Gallery(QWidget):
         self.set_pause = SettingsToggle(
             "智能暂停", "窗口最大化时暂停壁纸轮换", sp.get("enabled", False), c)
         self.set_pause.toggled.connect(self._on_smart_pause_toggle)
+        # 同步锁屏壁纸：独立开关，默认开启（跟随桌面壁纸），仅 deepin 显示。
+        if not IS_WIN:
+            self.set_lock_sync = SettingsToggle(
+                "同步锁屏", "锁屏壁纸跟随桌面壁纸", lock_sync.get("enabled", True), c)
+            self.set_lock_sync.toggled.connect(self._on_lock_sync_toggle)
         if IS_WIN:
             self.set_autostart = SettingsToggle(
                 "开机启动", "登录后自动运行轻格壁纸", autostart.get("enabled", True), c)
@@ -6465,7 +6477,8 @@ class Gallery(QWidget):
                 (self.set_mode, "set_shuffle"),
                 (self.set_freq, "set_clock"),
                 (self.set_pause, "set_pause"),
-            ] + ([(self.set_autostart, "set_autostart")] if IS_WIN else [])),
+            ] + ([(self.set_lock_sync, "set_lock_sync")] if not IS_WIN else [])
+              + ([(self.set_autostart, "set_autostart")] if IS_WIN else [])),
             ("时钟天气", [
                 (self.set_weather, "set_weather"),
                 (self.set_icon_source, "set_showweather"),
@@ -6671,6 +6684,14 @@ class Gallery(QWidget):
         except Exception:
             pass
         self.toast("智能暂停已开启" if on else "智能暂停已关闭")
+
+    def _on_lock_sync_toggle(self, on):
+        """同步锁屏壁纸：开启后桌面壁纸变化时跟随更新锁屏壁纸（deepin 专属）。"""
+        try:
+            http_json("/locksync/set?enabled=%d" % (1 if on else 0))
+        except Exception:
+            pass
+        self.toast("同步锁屏已开启" if on else "同步锁屏已关闭")
 
     def _on_autostart_toggle(self, on):
         """Windows 开机启动：写 HKCU\\...\\Run，失败时回弹开关并提示。"""
@@ -7023,6 +7044,9 @@ class Gallery(QWidget):
             self.set_city.set_city(wx.get("city", ""))
             sp = http_json("/smartpause") or {}
             self.set_pause.set_on(sp.get("enabled", False))
+            if not IS_WIN:
+                ls = http_json("/locksync") or {}
+                self.set_lock_sync.set_on(ls.get("enabled", True))
             # 0.2.81 新增偏好回填
             prefs = http_json("/prefs") or {}
             self._prefs = prefs

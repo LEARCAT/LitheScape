@@ -318,6 +318,31 @@ pub fn current_background_uris() -> Vec<String> {
         .collect()
 }
 
+/// 把当前桌面壁纸同步到 deepin 锁屏壁纸（Accounts1.User.SetGreeterBackground）。
+/// 实测免密、不写脏 ~/.config/dde-appearance/config.json、不新增缓存目录文件
+/// （直接把 file:// 原图路径写进 GreeterBackground 属性，不走自定义壁纸缓存复制）。
+/// 仅在「同步锁屏」开关开启时生效；非 deepin / Accounts1 不可用时静默跳过。
+#[cfg(not(windows))]
+pub fn sync_greeter_wallpaper(uri: &str) {
+    if !crate::config::load_lock_sync().enabled {
+        return;
+    }
+    let uid = cmd(&["id", "-u"]).unwrap_or_else(|| "1000".into());
+    let obj = format!("/org/deepin/dde/Accounts1/User{uid}");
+    let arg_uri = format!("string:{uri}");
+    let argv = vec![
+        "dbus-send",
+        "--system",
+        "--dest=org.deepin.dde.Accounts1",
+        "--type=method_call",
+        "--print-reply",
+        &obj,
+        "org.deepin.dde.Accounts1.User.SetGreeterBackground",
+        &arg_uri,
+    ];
+    let _ = cmd_output(&argv);
+}
+
 /// 原子化设置壁纸：一次 DBus 触发桌面重绘 + 紧跟纯文件原子替换恢复表。
 ///
 /// 根因：DDE 的 Set*Background* 系列 DBus 调用会把 QDBusError 文本写进恢复表
@@ -371,6 +396,8 @@ pub fn set_wallpaper(path: &Path) -> bool {
     // 让「设壁纸」与「恢复表一致」在本次调用内闭环完成。
     if ok {
         sync_dde_restore_wallpaper(&uri);
+        // 同步锁屏壁纸（独立开关，默认跟随桌面壁纸；system bus，实测免密且不影响 config.json）
+        sync_greeter_wallpaper(&uri);
     }
     ok
 }
@@ -1025,8 +1052,9 @@ mod tests {
         assert!(!setter.contains("SetWorkspaceBackgroundForMonitor") &&
                 !setter.contains("GetCurrentWorkspaceBackground"),
                 "set_wallpaper 不得再发循环设置或读回重试 DBus");
-        assert!(setter.contains("if ok {\n        sync_dde_restore_wallpaper(&uri);\n    }"),
-                "set_wallpaper 成功后须紧跟纯文件同步恢复表");
+        assert!(setter.contains("sync_dde_restore_wallpaper(&uri);") &&
+                setter.contains("sync_greeter_wallpaper(&uri);"),
+                "set_wallpaper 成功后须紧跟纯文件同步恢复表，并同步锁屏壁纸");
 
         // 2) sync_dde_restore_wallpaper 退化为纯文件清理，零 DBus
         assert!(!sync.contains("appearance_dbus(") && !sync.contains("cmd("),
@@ -1072,6 +1100,34 @@ mod tests {
         assert!(cal < startup,
                 "开机纯文件校准须在启动换壁纸之前执行，先清脏记录");
     }
+
+    #[test]
+    fn greeter_wallpaper_sync_is_gated_by_switch() {
+        // 回归：同步锁屏壁纸受独立开关控制，默认跟随桌面壁纸；走 system bus
+        // 的 Accounts1.User.SetGreeterBackground，实测免密、不写脏 config.json、
+        // 不新增自定义壁纸缓存。开关关闭时直接返回，不发任何外部命令。
+        let src = include_str!("bing.rs");
+        let greeter = &src[src.find("pub fn sync_greeter_wallpaper(").unwrap()
+            ..src.find("/// 原子化设置壁纸").unwrap()];
+        assert!(greeter.contains("crate::config::load_lock_sync().enabled"),
+                "同步锁屏须受独立开关控制");
+        assert!(greeter.contains("--system") &&
+                greeter.contains("org.deepin.dde.Accounts1") &&
+                greeter.contains("org.deepin.dde.Accounts1.User.SetGreeterBackground"),
+                "锁屏壁纸须走 system bus 的 Accounts1.User.SetGreeterBackground");
+        assert!(greeter.contains("cmd_output(&argv)"),
+                "锁屏调用须带超时保护，避免 Accounts1 无响应时挂死");
+
+        let cfg = include_str!("config.rs");
+        let lock = &cfg[cfg.find("pub struct LockSync").unwrap()
+            ..cfg.find("/// 界面偏好").unwrap()];
+        assert!(lock.contains("pub enabled: bool") &&
+                lock.contains("Self { enabled: true }"),
+                "同步锁屏开关默认开启（跟随桌面壁纸），老配置缺文件也按开启处理");
+        assert!(lock.contains("\"lock-sync.json\""),
+                "同步锁屏开关须独立持久化，不污染其它配置");
+    }
+
 
     #[test]
     fn gallery_pick_wallpaper_mode_follows_view() {

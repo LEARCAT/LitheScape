@@ -832,6 +832,43 @@ fn handle(stream: &mut TcpStream, shared: &Shared) {
             "enabled": c.enabled,
             "paused": crate::smart_pause::is_paused(),
         }));
+    } else if path == "/locksync" {
+        // 同步锁屏壁纸开关（Linux deepin 专属）：开启=桌面壁纸变化时同步到锁屏。
+        #[cfg(not(windows))]
+        json_response(stream, serde_json::json!({
+            "supported": true,
+            "enabled": crate::config::load_lock_sync().enabled,
+        }));
+        #[cfg(windows)]
+        json_response(stream, serde_json::json!({
+            "supported": false,
+            "enabled": false,
+        }));
+    } else if path == "/locksync/set" {
+        // 切换同步锁屏开关；开启时立即把当前桌面壁纸同步一次到锁屏，
+        // 免得用户打开开关后要等到下一次换壁纸才生效。
+        #[cfg(not(windows))]
+        {
+            let mut c = crate::config::load_lock_sync();
+            if let Some(v) = query_param(query, "enabled") {
+                c.enabled = parse_bool(&v);
+            }
+            crate::config::save_lock_sync(&c);
+            if c.enabled {
+                if let Some(uri) = crate::bing::current_background_uris().into_iter().next() {
+                    crate::bing::sync_greeter_wallpaper(&uri);
+                }
+            }
+            json_response(stream, serde_json::json!({
+                "ok": true,
+                "enabled": c.enabled,
+            }));
+        }
+        #[cfg(windows)]
+        json_response(stream, serde_json::json!({
+            "ok": false,
+            "enabled": false,
+        }));
     } else if path == "/autostart" {
         // Windows 开机启动：读 HKCU\...\Run，前端据此回显功能设置里的开关。
         #[cfg(windows)]
@@ -1416,6 +1453,24 @@ mod tests {
     }
 
     #[test]
+    fn locksync_route_returns_switch_state() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || handle(&mut server, &shared()));
+        client
+            .write_all(b"GET /locksync HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        worker.join().unwrap();
+        assert!(resp.contains("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"supported\"") && resp.contains("\"enabled\""));
+    }
+
+    #[test]
     fn viewpick_route_returns_both_picks() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1687,6 +1742,11 @@ mod tests {
             // 智能暂停：功能设置页开关，窗口最大化时暂停轮换
             "self.set_pause", "智能暂停", "/smartpause/set?enabled=%d",
             "窗口最大化时暂停壁纸轮换",
+            // 同步锁屏壁纸：壁纸设置里的独立四字开关，默认跟随桌面壁纸（deepin 专属）
+            // 图标用同源 Lucide 挂锁 set_lock_sync，不与「壁纸图库」的 set_wallpaper 重复
+            "self.set_lock_sync", "同步锁屏", "/locksync/set?enabled=%d",
+            "锁屏壁纸跟随桌面壁纸", "http_json(\"/locksync\")",
+            "(self.set_lock_sync, \"set_lock_sync\")",
             // 0.2.81 设计稿：分组标题 + 壁纸仓库两态 + 假开关全部接线
             "class SettingsSection", "self.set_source", "self.set_mode", "self.set_freq",
             "self.set_city_auto", "self.set_theme_color", "self.set_ui_mode",

@@ -510,6 +510,33 @@ pub fn save_smart_pause(cfg: &SmartPause) {
     save_json(&smart_pause_path(), cfg);
 }
 
+/// 锁屏壁纸同步开关（Linux deepin 专属）：开启后每次换桌面壁纸同步到锁屏壁纸。
+/// 默认开启（跟随桌面壁纸），用户可在「壁纸设置」里关闭；老配置缺文件时按
+/// Default 视为开启，升级后无需迁移。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockSync {
+    pub enabled: bool,
+}
+
+impl Default for LockSync {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+pub fn lock_sync_path() -> PathBuf {
+    crate::platform::state_dir().join("lock-sync.json")
+}
+
+pub fn load_lock_sync() -> LockSync {
+    load_json(&lock_sync_path())
+}
+
+pub fn save_lock_sync(cfg: &LockSync) {
+    save_json(&lock_sync_path(), cfg);
+}
+
 /// Windows 开机启动开关（对齐轻格手写 AppSettings.AutoStart，默认开启）。
 /// 独立于其它配置，用户可在功能设置里随时关闭；关闭后重启不会自动再打开。
 #[cfg(windows)]

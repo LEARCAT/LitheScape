@@ -1,5 +1,10 @@
 lithescape (0.3.3) unstable; urgency=medium
 
+  * 新增「同步锁屏」独立开关（壁纸设置分组，默认开启，跟随桌面壁纸）：
+    Linux deepin 下换壁纸后同步调用 Accounts1.User.SetGreeterBackground
+    把同一张壁纸设为锁屏壁纸；实测免密、不写脏 DDE 恢复表、不新增缓存。
+  * 设置页回填与开关状态独立持久化（lock-sync.json），关闭后不再同步。
+  * Windows 侧不受影响（仅 Linux deepin 生效）。
   * 彻底解决岁序迁流「同字体大卡完整、小卡末位数字明显不同」：在右余量算法
     （time_right_overflow_pad）已消除 label 矩形裁切的基础上，进一步定位到
     FreeType 小字号网格拟合差异（Fugaz One「2」在 59px 右下斜脚被压平，
